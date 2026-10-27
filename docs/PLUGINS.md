@@ -326,10 +326,12 @@ the user confirms it, so escape really is a cancel; and space a run of icons by 
 for every pair** — an even split of the path — rather than giving each pair exactly the
 room its local direction demands. The latter is defensible pair by pair and looks wrong:
 a path that steepens then flattens comes out bunched where it steepened and sparse where
-it flattened. A run also has the two end margins of slack to slide in, and sliding it
-whole keeps every gap identical, so pick the phase that clashes least with trails already
-arranged before moving any single icon; that, and nudging only icons that land on
-*another* trail, is what keeps a crossing from deforming an otherwise even run. The
+it flattened. The two ends are inset by half an icon plus the edge margin when the path
+ends near a screen edge, so the first and last icons are not clamped inwards while their
+neighbours stay put; an interior end needs no inset, so it keeps the path's full length
+for spacing. An icon that lands on one from another trail, or a curving path that doubles
+back on itself, is nudged along its own path to a clear place — but only when one exists:
+a trail that is genuinely full keeps its even run and says so in the log. The
 icons are then shared between the trails **by length, not by count** — a short trail
 given as many icons as a long one is cramped while the long one is sparse, and the
 spacing either side of a crossing stops matching; what is wanted is the same gap on every

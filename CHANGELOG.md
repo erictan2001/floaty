@@ -17,6 +17,14 @@ The plugin API version is a different number with a policy of its own — see
   requires a bump for. The bump to `PLUGIN_API_VERSION = 3` ships in a later app release,
   together with a one-release window in which a manifest declaring `2` still loads.
 
+### Fixed
+
+- **Trail placement no longer piles icons at a path end.** The first and last places are
+  inset by half an icon when the path ends near a screen edge, so they are not clamped
+  inwards while their neighbours stay put. A pair that still actually overlaps — a
+  curving path can double back on itself — is moved along its path to a clear place when
+  there is one.
+
 ## 0.3.0 - 2026-10-27
 
 ### Added

@@ -63,8 +63,9 @@ The file is long because the problem is. The parts worth stealing:
 - **One gap for the whole run.** Icons are spaced evenly along the path (not by
   the room each pair's local direction wants), and the icons are shared between
   several trails by *length* — a trail's share of the icons is its share of the
-  total length — which is what keeps the spacing on either side of a crossing
-  identical.
+  total length. The first and last places are inset by half an icon when the path
+  ends near an edge, so they are not clamped inwards; a pair that still overlaps
+  is moved along its path when a clear place exists.
 - **`openMode(mode, {silent: true, paths})`** is the same code path a load uses:
   it skips the surface, the slot resize and the panel hiding, and arranges
   straight away.

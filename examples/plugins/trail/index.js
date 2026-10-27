@@ -43,6 +43,44 @@ const GAP = 6;
  */
 const BACKDROP = "rgba(11,10,20,.55)";
 
+/**
+ * Two rectangles actually intersecting, without the breathing room `overlaps`
+ * insists on. The even run is allowed to sit within `GAP` of itself when the
+ * trail is full — that reads as one line — but a real intersection is a pile.
+ */
+export const hardOverlap = (a, b) =>
+  a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
+
+/**
+ * How far along a path an icon's centre must start/end so its rectangle is not
+ * clamped into the desktop.
+ *
+ * Only the edge the run actually faces matters: a horizontal run beside a top
+ * edge is shifted down as a whole, which does not put two icons on each other.
+ * A diagonal projects the half-extent of the icon onto its own direction. Zero
+ * for an end that is already well inside the screen, so an interior path keeps
+ * the full length for its spacing.
+ */
+export const marginFor = (area, w, h, from, to) => {
+  const needX = w / 2 + EDGE;
+  const needY = h / 2 + EDGE;
+  const dx = Math.abs(to.x - from.x);
+  const dy = Math.abs(to.y - from.y);
+  const len = Math.hypot(dx, dy);
+  if (len < 1) return 0;
+  const nearX = from.x - area.x < needX || area.x + area.w - from.x < needX;
+  const nearY = from.y - area.y < needY || area.y + area.h - from.y < needY;
+  // Only the axis the run mostly travels along can turn a clamp into a pile: a
+  // nearly horizontal run beside a top edge is shifted down as a whole, while a
+  // tiny x component is no reason to inset the whole path by hundreds of pixels.
+  const horizontal = dx >= dy;
+  const near = horizontal ? nearX : nearY;
+  if (!near) return 0;
+  const along = horizontal ? dx / len : dy / len;
+  if (along <= 0) return 0;
+  return (horizontal ? needX : needY) / along;
+};
+
 export default {
   async mount(root, id, api) {
     const rec = await api.record.load(id);
@@ -1110,10 +1148,10 @@ export default {
         };
 
         /**
-         * The same place, nudged along its own path until no icon *from another trail* is
-         * standing there. Within a single trail the run is evenly spaced and stays that
-         * way: a trail too short for its icons reads better evenly spaced and slightly
-         * touching than shoved about to separate pairs nobody can tell apart.
+         * The same place, nudged along its own path until no icon *from another
+         * trail* is standing there. The first pass is deliberately limited to other
+         * trails so the even run stays even; a pair that still actually overlaps is
+         * settled after all trails are placed (see the repair loop below).
          */
         const clearOf = (path, cum, spot, entry, others) => {
           const clash = (r) => others.some((o) => o.trail !== entry.trail && overlaps(o, r));
@@ -1125,12 +1163,16 @@ export default {
           );
         };
 
+        /**
+         * How far along the path an icon's centre must start/end is `marginFor`,
+         * at the top of this module: an end near an edge is inset by the half
+         * extent it would otherwise be clamped by; an interior end is not inset
+         * at all, so the spacing keeps the whole path.
+         */
         all.forEach((path, ti) => {
           const group = groups[ti].slice();
           const cum = cumByTrail[ti];
           const total = cum[cum.length - 1];
-          const inset = Math.min(26, total / 8);
-          const span = Math.max(0, total - inset * 2);
           const n = group.length;
           // keep the order they already stand in along this path, so the run below
           // never has to move one past another
@@ -1142,36 +1184,36 @@ export default {
           // where it steepened and sparse where it flattened, which reads as a bad
           // arrangement however sound each gap is on its own. One gap for the run is what
           // "distributed along the trail" looks like.
+          //
+          // The run starts and ends far enough from the path's ends that its own icon
+          // is not clamped into the desktop. With the old fixed 26px inset, the first
+          // icon was pushed in by half its width while the second stayed put — two
+          // icons at the start of a path that had room to spare came out on top of
+          // each other. The margins use the largest icon in the group, so no smaller
+          // one can be the reason a neighbour gets clamped.
+          const widest = group.reduce((m, e) => Math.max(m, e.w), 0);
+          const tallest = group.reduce((m, e) => Math.max(m, e.h), 0);
+          const shape = { w: widest, h: tallest };
+          const startMargin = Math.min(
+            total / 2,
+            marginFor(area, shape.w, shape.h, path[0], path[1] ?? path[0]),
+          );
+          const endMargin = Math.min(
+            total / 2,
+            marginFor(
+              area,
+              shape.w,
+              shape.h,
+              path[path.length - 1],
+              path[path.length - 2] ?? path[0],
+            ),
+          );
+          const span = Math.max(0, total - startMargin - endMargin);
           const gap = n > 1 ? span / (n - 1) : 0;
-
-          // The run can still slide by the two end margins without leaving the path, and
-          // sliding it whole keeps every gap identical — so where another trail has already
-          // been arranged, pick the phase that clashes least with it. This is the cheap way
-          // to keep a crossing clear: phase the run rather than disturb it.
-          const phase = (() => {
-            if (n < 2 || inset < 1) return inset;
-            let bestAt = inset;
-            let bestHits = Infinity;
-            for (let k = 0; k <= 8; k++) {
-              const at = (2 * inset * k) / 8;
-              let hits = 0;
-              for (let i = 0; i < n; i++) {
-                const r = rectOn(path, cum, at + gap * i, group[i]);
-                for (const o of taken) {
-                  if (overlaps(o, r)) hits += 1;
-                }
-              }
-              if (hits < bestHits || (hits === bestHits && Math.abs(at - inset) < Math.abs(bestAt - inset))) {
-                bestHits = hits;
-                bestAt = at;
-              }
-            }
-            return bestAt;
-          })();
 
           const ats = [];
           for (let i = 0; i < n; i++) {
-            ats.push(n > 1 ? phase + gap * i : total / 2);
+            ats.push(n > 1 ? startMargin + gap * i : total / 2);
           }
 
           group.forEach((entry, i) => {
@@ -1193,10 +1235,13 @@ export default {
         });
 
         /**
-         * The crossings. Within a trail the run is even by construction; where two trails
-         * cross, an icon can land on one from the other, and that is the one thing even
-         * spacing cannot sort out on its own. Move whichever of the pair has the shorter
-         * way out along its own path — nothing else moves, so the even runs stay even.
+         * The overlaps even spacing cannot sort out. Within a trail the run is even
+         * by construction, so a pair there only gets moved when the rectangles
+         * actually intersect — being within the breathing gap still reads as one
+         * line and keeps the run even. Across trails the gap is kept, because two
+         * runs have no other relationship to preserve. Move whichever icon has the
+         * shorter way out along its own path, and only when a clear place exists;
+         * a trail that is genuinely full keeps the even run and says so below.
          */
         const moveAlong = (it) => {
           const end = it.cum[it.cum.length - 1];
@@ -1229,9 +1274,12 @@ export default {
           stuck = 0;
           for (let a = 0; a < placed.length; a++) {
             for (let b = a + 1; b < placed.length; b++) {
-              // only crossings here: within a trail the even run stays as it is
-              if (placed[a].trail === placed[b].trail) continue;
-              if (!overlaps(placed[a], placed[b])) continue;
+              const sameTrail = placed[a].trail === placed[b].trail;
+              if (
+                sameTrail ? !hardOverlap(placed[a], placed[b]) : !overlaps(placed[a], placed[b])
+              ) {
+                continue;
+              }
               // the later one moves by default: it is the one that landed on the other
               if (!moveAlong(placed[b]) && !moveAlong(placed[a])) stuck++;
             }
@@ -1248,9 +1296,11 @@ export default {
             if (placed[a].trail === placed[b].trail && overlaps(placed[a], placed[b])) tight++;
           }
         }
-        if (stuck > 0) api.log(`trail ${id}: ${stuck} crossing pair(s) could not be separated`);
+        if (stuck > 0) api.log(`trail ${id}: ${stuck} overlapping pair(s) could not be separated`);
         if (tight > 0) {
-          api.log(`trail ${id}: ${tight} pair(s) touch at even spacing — the trail is short for ${placed.length} icon(s)`);
+          api.log(
+            `trail ${id}: ${tight} pair(s) touch at even spacing — the trail is short for ${placed.length} icon(s)`,
+          );
         }
 
         // walk each icon along its trail to its place: the trail says where it
@@ -1264,8 +1314,12 @@ export default {
               const p = pointAt(it.path, it.cum, it.from + (it.to - it.from) * eased);
               api.setPos(
                 it.id,
-                Math.round(Math.min(Math.max(p.x - it.w / 2, area.x + EDGE), area.x + area.w - it.w - EDGE)),
-                Math.round(Math.min(Math.max(p.y - it.h / 2, area.y + EDGE), area.y + area.h - it.h - EDGE)),
+                Math.round(
+                  Math.min(Math.max(p.x - it.w / 2, area.x + EDGE), area.x + area.w - it.w - EDGE),
+                ),
+                Math.round(
+                  Math.min(Math.max(p.y - it.h / 2, area.y + EDGE), area.y + area.h - it.h - EDGE),
+                ),
               );
             }
             if (k < 1) requestAnimationFrame(tick);
@@ -1326,7 +1380,9 @@ export default {
         try {
           await api.invoke("floaty_refresh", { ids });
         } catch {
-          api.log(`trail ${id}: floaty_refresh unavailable — the places are saved, the icons will follow on restart`);
+          api.log(
+            `trail ${id}: floaty_refresh unavailable — the places are saved, the icons will follow on restart`,
+          );
         }
 
         // Put them where the trail says once more, after the rebuild. A widget that
