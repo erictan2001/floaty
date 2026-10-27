@@ -282,8 +282,10 @@ export interface PlacementPlan {
  * A saved position is the truth — the user is the one who put it there — so this only finds
  * places for records that have none: a fresh widget the backend wrote at (0, 0), and, when
  * `tidy` says so, the desktop items, which is a deliberate instruction and overrides both a
- * hand-dragged position and a widget's own arrangement. Everything else is taken as placed,
- * and the grid lays itself around it.
+ * hand-dragged position and a widget's own arrangement. `obstacles` are records the caller
+ * is *not* moving (panels, notes, the other layer's widgets): they are laid into the plan
+ * where they stand, so a tidy goes around them instead of through them. Everything else is
+ * taken as placed, and the grid lays itself around it.
  *
  * The desktop has gravity, so a slot is only a place an icon will *stay* if something holds
  * it up: pinned icons fill rows from the top, and a tidy stacks the rest up from the floor,
@@ -294,7 +296,7 @@ export interface PlacementPlan {
  */
 export function plan(
   records: WidgetRecord[],
-  opts: { area: Area; top: boolean; tidy?: boolean },
+  opts: { area: Area; top: boolean; tidy?: boolean; obstacles?: WidgetRecord[] },
 ): PlacementPlan {
   const { area, top } = opts;
   const tidy = opts.tidy === true;
@@ -303,6 +305,16 @@ export function plan(
   const floorZone = new Set<string>();
   const moves: Array<{ id: string; x: number; y: number }> = [];
   const arranged: string[] = [];
+
+  // The desktop does not stop at the kinds tidy moves: a note, a clock, a panel or a
+  // widget on the other layer still holds the place it was put in, and an icon must be
+  // laid around it. A record the caller is moving is not also an obstacle.
+  const movable = new Set(records.map((rec) => rec.id));
+  for (const rec of opts.obstacles ?? []) {
+    if (movable.has(rec.id)) continue;
+    const { w, h } = pluginSize(rec);
+    placed.push({ id: rec.id, x: rec.x, y: rec.y, w, h });
+  }
 
   const sorted = [...records].sort((a, b) => layoutPriorityFor(a.kind) - layoutPriorityFor(b.kind));
 

@@ -24,6 +24,9 @@ The plugin API version is a different number with a policy of its own — see
   inwards while their neighbours stay put. A pair that still actually overlaps — a
   curving path can double back on itself — is moved along its path to a clear place when
   there is one.
+- **Tidy lays the icons around every other floatie on the desktop.** Notes, clocks, panels
+  and pinned widgets, on either layer, keep their places and are counted as obstacles
+  instead of being ignored while icons were stacked underneath them.
 
 ## 0.3.0 - 2026-10-27
 

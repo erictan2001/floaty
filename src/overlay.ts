@@ -898,8 +898,10 @@ function mountDesktop(root: HTMLElement): void {
    * Put this layer's icons back in order.
    *
    * Reuses the layout pass with `tidy`, which overrides saved positions and any
-   * earlier arrangement for the icons (never for the panels), and then remounts
-   * them so the desktop shows the new places instead of carrying on falling.
+   * earlier arrangement for the icons. Everything else on the screen — notes,
+   * clocks, panels, widgets on the other layer — keeps its place and is handed to
+   * the plan as an obstacle, so the grid goes around it instead of stacking icons
+   * underneath it.
    *
    * The positions about to be overwritten are recorded as an undo step first:
    * this is the only place that has them, and a tidy is worth being able to take
@@ -916,7 +918,17 @@ function mountDesktop(root: HTMLElement): void {
       label: "tidy",
       restore: mine.map((rec) => ({ id: rec.id, record: JSON.parse(JSON.stringify(rec)) })),
     }).catch(() => undefined);
-    const layout = plan(mine, { area: mon, top, tidy: true });
+    // Every record that reaches this screen, on either layer and of any kind, is in
+    // the way: a note is as solid as an icon even though tidy does not move it. The
+    // rectangle is tested, not its top-left, because a panel can hang in from the
+    // screen next door.
+    const obstacles = records.filter((rec) => {
+      const { w, h } = pluginSize(rec);
+      return (
+        rec.x < mon.x + mon.w && rec.x + w > mon.x && rec.y < mon.y + mon.h && rec.y + h > mon.y
+      );
+    });
+    const layout = plan(mine, { area: mon, top, tidy: true, obstacles });
     applyPlan(mine, layout);
     if (layout.moves.length > 0) {
       await invoke("floaty_refresh", { ids: layout.moves.map((m) => m.id) }).catch(() => undefined);

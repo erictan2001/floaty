@@ -467,6 +467,27 @@ describe("plan", () => {
     expect(r.arranged).toEqual([]);
   });
 
+  it("lays a tidied icon around every other floatie on the screen", () => {
+    // A note and a clock are not moved by a tidy, but they still occupy the desktop —
+    // including the floor cells the first icons would otherwise take. The clock is on
+    // the top layer here: the grid still has to go around it.
+    const note = rec("n", "note", 0, 600);
+    const clock = rec("c", "clock", 400, 700, { on_top: true });
+    const r = plan([rec("a", "app", 0, 0), rec("b", "file", 0, 0)], {
+      area: SCREEN_A,
+      top: false,
+      tidy: true,
+      obstacles: [note, clock],
+    });
+    expect(r.moves.map((m) => m.id)).toEqual(["a", "b"]);
+    expect(r.arranged).toEqual(["a", "b"]);
+    for (const move of r.moves) {
+      const box = { x: move.x, y: move.y, w: BODY.w, h: BODY.h };
+      expect(overlaps(box, { x: note.x, y: note.y, w: 300, h: 330 })).toBe(false);
+      expect(overlaps(box, { x: clock.x, y: clock.y, w: 250, h: 330 })).toBe(false);
+    }
+  });
+
   it("stacks a tidied icon from the floor upwards, one cell apart", () => {
     const r = plan([rec("a", "app", 0, 0), rec("f", "file", 0, 0), rec("d", "folder", 0, 0)], {
       area: SCREEN_A,
