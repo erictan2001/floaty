@@ -766,6 +766,9 @@ function mountDesktop(root: HTMLElement): void {
           y: Math.round(at.y),
         }).catch(() => undefined);
       });
+      // wry's own drop target misses the WebView2 render widget, so Explorer
+      // refuses the drop over the icons; replace it on the whole window tree.
+      void invoke("floaty_install_drop_target").catch(() => undefined);
     } catch {
       /* the webview bridge is not there: nothing to drop onto */
     }

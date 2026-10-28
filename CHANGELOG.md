@@ -19,6 +19,11 @@ The plugin API version is a different number with a policy of its own — see
 
 ### Fixed
 
+- **Files dragged from Explorer onto an icon or widget are accepted again.** On Windows
+  the page is drawn in windows owned by the WebView2 browser process, and wry's drop
+  target sits on a window OLE never reaches from there, so every file drag showed the
+  no-entry cursor. The overlay now puts its own drop target on every window it draws in,
+  cross-process included, and keeps looking while Chromium's own target settles.
 - **Trail placement no longer piles icons at a path end.** The first and last places are
   inset by half an icon when the path ends near a screen edge, so they are not clamped
   inwards while their neighbours stay put. A pair that still actually overlaps — a

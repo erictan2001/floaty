@@ -54,6 +54,9 @@ pub(crate) use sleep_resume::*;
 mod desktop_windows;
 pub(crate) use desktop_windows::*;
 
+mod native_drop;
+pub(crate) use native_drop::*;
+
 mod app_discovery_launch;
 pub(crate) use app_discovery_launch::*;
 
@@ -487,6 +490,7 @@ pub fn run() {
             floaty_palette_state,
             floaty_presence,
             floaty_drop_paths,
+            floaty_install_drop_target,
             floaty_clipboard_paste,
             floaty_clipboard_copy,
             floaty_gesture_begin,

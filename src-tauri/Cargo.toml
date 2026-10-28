@@ -33,6 +33,7 @@ sha2 = "0.10"
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [
     "Win32_Foundation",
+    "Win32_Graphics_Gdi",
     "Win32_Media",
     "Win32_Media_Audio",
     "Win32_Security",
@@ -54,6 +55,9 @@ windows = { version = "0.62", features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
+# `#[implement(IDropTarget)]` expands to `windows_core::…`; the macro needs the crate
+# by name even though `windows` already pulls it in.
+windows-core = "0.62"
 
 [features]
 default = ["custom-protocol"]
