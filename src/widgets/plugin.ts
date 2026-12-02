@@ -146,6 +146,17 @@ export interface WidgetApi {
    * function that stops listening early. See `PluginEventName` for the list.
    */
   on: (id: string, event: PluginEventName, fn: (payload: unknown) => void) => () => void;
+
+  // ---- apiVersion 3 ----
+  // Additive. Present only for an installed plugin that says 3 and declares a source, and
+  // bound to that plugin's own kind.
+
+  /**
+   * The text of one of the `sources` the manifest declares, by name. Floaty fetches it, at
+   * most once per the source's `every`; every call inside that time gets the same answer.
+   * The address is the manifest's: the page cannot choose it.
+   */
+  source?: (name: string) => Promise<string>;
 }
 
 /** The events a plugin may listen for, and the app event each is forwarded from. */
@@ -310,7 +321,7 @@ export interface FloatyPlugin {
  * `src-tauri/src/plugins.rs` — `scripts/check-plugins.mjs` reads both and fails
  * when they drift.
  */
-export const WIDGET_API_VERSION = 2;
+export const WIDGET_API_VERSION = 3;
 
 /** The api object handed to every `mount`. */
 export const widgetApi: WidgetApi = {
@@ -397,9 +408,15 @@ export const widgetApi: WidgetApi = {
 };
 
 /**
+ * The surface a manifest that says `"apiVersion": 2` gets: this build's members, labelled 2.
+ * `source` is apiVersion 3, so it refuses.
+ */
+const v2Api: WidgetApi = { ...widgetApi, apiVersion: 2, source: refuse("source", 3) };
+
+/**
  * The surface a manifest that says `"apiVersion": 1` gets.
  *
- * The new members are there but refuse: a plugin that calls one is told what to
+ * The newer members are there but refuse: a plugin that calls one is told what to
  * put in its manifest, which is more use than "api.every is not a function".
  */
 const legacyApi: WidgetApi = {
@@ -409,11 +426,12 @@ const legacyApi: WidgetApi = {
   every: refuse("every"),
   after: refuse("after"),
   on: refuse("on"),
+  source: refuse("source", 3),
 };
 
-function refuse(what: string): (...args: unknown[]) => never {
+function refuse(what: string, version = 2): (...args: unknown[]) => never {
   return () => {
-    throw new Error(`api.${what} needs "apiVersion": 2 in plugin.json`);
+    throw new Error(`api.${what} needs "apiVersion": ${version} in plugin.json`);
   };
 }
 
@@ -451,6 +469,7 @@ export const ALLOWED_PLUGIN_COMMANDS: ReadonlySet<string> = new Set([
   "floaty_overlay_area",
   "floaty_update_hit_rects",
   "floaty_heartbeat",
+  "floaty_source",
 ]);
 
 /** Wrap an API surface with access controls for third-party plugins. */
@@ -478,10 +497,19 @@ export function createScopedPluginApi(kind: string, baseApi: WidgetApi): WidgetA
 /** The api to hand a plugin of this kind: the surface its manifest promised. */
 export function pluginApi(kind: string): WidgetApi {
   const entry = installedEntries().find((candidate) => candidate.id === kind);
-  const base = entry && entry.api_version < WIDGET_API_VERSION ? legacyApi : widgetApi;
+  const version = entry?.api_version ?? WIDGET_API_VERSION;
+  const base = version >= 3 ? widgetApi : version === 2 ? v2Api : legacyApi;
   const isBuiltin = BUILTINS.some((p) => p.kind === kind);
   if (!isBuiltin) {
-    return createScopedPluginApi(kind, base);
+    const scoped = createScopedPluginApi(kind, base);
+    // a source is named by the manifest, so the member exists only for a plugin that declares one
+    if (version >= 3 && entry && entry.sources.length > 0) {
+      return {
+        ...scoped,
+        source: (name: string) => scoped.invoke<string>("floaty_source", { kind, name }),
+      };
+    }
+    return scoped;
   }
   return base;
 }

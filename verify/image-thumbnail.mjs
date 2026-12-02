@@ -1,23 +1,25 @@
 /**
  * Durable probe: an image file's icon must be its own picture, not the generic image glyph.
  *
- * Adds a real floatie per image file and reads the icon the record actually holds — the same
- * path a user's photo takes when they drop it on the desktop. The bytes compared are the
- * ones the tile draws.
+ * Pastes a real image file onto the desktop per case, then reads the icon the record actually
+ * holds — the same path a user's photo takes when it is pasted there. The bytes compared are
+ * the ones the tile draws.
  *
- * IT MAKES ITS OWN IMAGES. It never points at a file you already had: `floaty_add_launcher`
- * *moves* the file it is given into the launcher's root (that is what makes a drag work),
- * so a probe that borrows your pictures destroys them. Every file here is generated into a
- * temp folder and removed on the way out.
+ * IT MAKES ITS OWN IMAGES. It never points at a file you already had: a paste *moves* the file
+ * it is given onto the desktop (or copies it), so a probe that borrows your pictures would move
+ * them. Every file here is generated into a temp folder and removed on the way out. The paste
+ * reads a path copied as text, so the probe puts its paths on the clipboard and puts the text
+ * back at the end (other clipboard formats are not kept).
  *
  * Usage: node verify/image-thumbnail.mjs [port]
  */
 import { APP_PORT } from "./cdp.mjs";
 import { attach, flag, probe } from "./runtime.mjs";
+import { spawnSync } from "node:child_process";
 import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
 import { deflateSync } from "node:zlib";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 
 const port = Number(flag("port", process.argv[3] ?? APP_PORT));
 const { check, skip, finish } = probe("image-thumbnail");
@@ -96,23 +98,45 @@ const CASES = [
   { name: "over-cap-tall.png", w: 300, h: 600, colour: [230, 180, 30] },
 ];
 
+/** Run a PowerShell snippet and return what it wrote to stdout. */
+function ps(script) {
+  const out = spawnSync(
+    "powershell.exe",
+    [
+      "-NoProfile",
+      "-ExecutionPolicy",
+      "Bypass",
+      "-EncodedCommand",
+      Buffer.from(script, "utf16le").toString("base64"),
+    ],
+    { encoding: "utf8" },
+  );
+  return out.stdout ?? "";
+}
+const setClipboard = (text) => ps(`Set-Clipboard -Value '${text.replaceAll("'", "''")}'`);
+
 const dir = mkdtempSync(join(tmpdir(), "floaty-image-probe-"));
 const added = [];
+const clipboard = ps(
+  "[Console]::OutputEncoding = [Text.Encoding]::UTF8; [Console]::Out.Write([string](Get-Clipboard -Raw))",
+);
 try {
-  for (const c of CASES) {
+  for (const [i, c] of CASES.entries()) {
     const file = join(dir, c.name);
     writeFileSync(file, makePng(c.w, c.h, c.colour));
     try {
-      const rec = await app.invoke("floaty_add_launcher", {
-        name: `probe-${c.name}`,
-        path: file,
-      });
+      setClipboard(file);
+      await app.invoke("floaty_clipboard_paste", { x: 200 + i * 40, y: 200 + i * 40 });
+      const rec = (await app.invoke("floaty_list")).find(
+        (r) => basename(r.data?.target ?? "") === c.name,
+      );
+      if (!rec) throw new Error("the paste left no floatie for it");
       // The record comes back without an icon: resolution is lazy, and this is the call that
       // does it — the same one a widget makes when it mounts.
       const icon = await app.invoke("floaty_icon", { id: rec.id });
-      added.push({ ...c, id: rec.id, icon: icon ?? "" });
+      added.push({ ...c, id: rec.id, target: rec.data.target, icon: icon ?? "" });
     } catch (e) {
-      check(false, `${c.name}: could not be added as a floatie — ${e}`);
+      check(false, `${c.name}: could not be pasted onto the desktop — ${e}`);
     }
   }
 
@@ -179,8 +203,12 @@ try {
   }
 } finally {
   // Leave the desktop as it was found. These records exist only to prove the point.
-  for (const { id } of added) await app.invoke("floaty_delete", { id }).catch(() => {});
+  for (const { id, target } of added) {
+    await app.invoke("floaty_delete", { id }).catch(() => {});
+    rmSync(target, { force: true });
+  }
   rmSync(dir, { recursive: true, force: true });
+  setClipboard(clipboard);
   await app.close();
 }
 finish();

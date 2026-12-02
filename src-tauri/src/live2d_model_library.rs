@@ -182,9 +182,8 @@ pub(crate) fn scan_models_blocking(root: String) -> Vec<Live2dModelEntry> {
 
 #[tauri::command]
 pub(crate) async fn floaty_scan_models(root: String, app: AppHandle) -> Vec<Live2dModelEntry> {
-    if !root.trim().is_empty() {
-        allow_asset_path(&app, &root);
-    }
+    // Listing a folder adds nothing to the asset scope: the saved Live2D folder is already in
+    // it, and a model is only loaded from there.
     let out = tauri::async_runtime::spawn_blocking(move || scan_models_blocking(root))
         .await
         .unwrap_or_default();
@@ -198,8 +197,9 @@ pub(crate) fn floaty_set_widget_model(
     model: String,
     app: AppHandle,
 ) -> Result<(), String> {
-    if !model.trim().is_empty() {
-        allow_asset_path(&app, &model);
+    // A model is one of the Live2D folder's own. That folder is already in the asset scope.
+    if !model.trim().is_empty() && !under_root(&model, &load_settings(&app).live2d_root) {
+        return Err("that model is not in the Live2D folder".into());
     }
     store::with(&app, |s| -> Result<(), String> {
         // Read first, write second: a widget that is not a live2d one is refused before

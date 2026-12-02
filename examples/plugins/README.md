@@ -9,6 +9,7 @@ read.
 | --- | --- | --- |
 | [countdown](countdown) | a widget that keeps to itself: counts down to a moment you name and pick | a whole widget in ~200 commented lines — two fields edited in place (a text field and a date picker, with the focus rules between them written out), state in the record, a timer floaty owns (`api.every`), and the standard drag / menu / resize affordances |
 | [trail](trail) | a widget that acts on the desktop: draw a path and the floaties line up along it | the harder half — taking the mouse away from the desktop, moving *other* widgets, and arrangements you can save and load back |
+| [zen](zen) | a widget that reads from the internet: a line from GitHub's Zen, fetched every five minutes | the one outside request a plugin may make — the address is declared in `plugin.json` and approved with the plugin, and the widget asks for it by name |
 
 ## Installing one
 
@@ -51,6 +52,10 @@ object `mount(root, id, api)` is handed, which is the surface documented in
   without telling the module). `api.after`, `api.notify` and `api.on(id, event, …)`
   are the one-shot, notification and event parts of the same set. A manifest that
   says `2` gets them; one that says `1` still loads and gets none of them.
+- **A declared source** (zen) — `"sources"` in `plugin.json` names the one address the
+  widget may read, and `api.source("zen")` returns its text. Floaty fetches it, at
+  most once per the source's `every`, so the widget never sees the address. A manifest
+  that says `3` gets it.
 - **Acting on other floaties** (trail) — `api.invoke("floaty_list")` to read the
   desktop, `api.setPos` / `api.record.save` to move an item and keep its record
   in step, and `floaty_refresh` to make the ones already on screen re-read their

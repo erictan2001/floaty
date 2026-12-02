@@ -24,6 +24,7 @@ import {
   widgetApi,
   WidgetApi,
 } from "./plugin";
+import { loadPluginManifest, type PluginManifestEntry } from "./pluginManifest";
 
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: vi.fn((cmd: string, args?: unknown) => Promise.resolve({ cmd, args })),
@@ -80,4 +81,46 @@ describe("Plugin Sandboxing and Scoped API", () => {
       msg: "[plugin:sample-widget] hello world",
     });
   });
+
+  it("gives an installed plugin the surface its manifest asks for", async () => {
+    vi.mocked(invoke).mockResolvedValueOnce([
+      installed("old", 1),
+      installed("two", 2),
+      installed("three", 3),
+      installed("zen", 3, ["zen"]),
+    ]);
+    await loadPluginManifest();
+    expect(pluginApi("three").apiVersion).toBe(3);
+    expect(pluginApi("three").source).toBeUndefined();
+    expect(pluginApi("two").every).toBe(widgetApi.every);
+    expect(pluginApi("old").every).not.toBe(widgetApi.every);
+    expect(() => pluginApi("two").source?.("zen")).toThrow('api.source needs "apiVersion": 3');
+    expect(() => pluginApi("old").source?.("zen")).toThrow('api.source needs "apiVersion": 3');
+    await pluginApi("zen").source?.("zen");
+    expect(invoke).toHaveBeenCalledWith("floaty_source", { kind: "zen", name: "zen" });
+  });
 });
+
+/** An installed plugin as the backend lists it, with only what the api choice reads. */
+function installed(id: string, api_version: number, sources: string[] = []): PluginManifestEntry {
+  return {
+    id,
+    name: id,
+    description: "",
+    enabled: true,
+    default_size: [300, 300],
+    min_size: [100, 100],
+    max_size: [900, 900],
+    resizable: true,
+    desktop_item: null,
+    add_label: null,
+    layout_priority: 5,
+    source: "installed",
+    entry: `/plugins/${id}/index.js`,
+    version: "1.0.0",
+    author: "",
+    api_version,
+    sources,
+    trusted: true,
+  };
+}

@@ -23,7 +23,6 @@ import {
   setPluginEnabled,
   settings,
   updateSettings,
-  widgets,
 } from "../store";
 
 let host: HTMLElement | undefined;
@@ -196,22 +195,6 @@ async function setPluginTrusted(entry: PluginManifestEntry, trusted: boolean): P
   await reloadWidgets();
 }
 
-/** What an archive holds, as the backend reads it before installing anything. */
-interface ArchiveReport {
-  id: string;
-  name: string;
-  version: string;
-  author: string;
-  description: string;
-  api_version: number;
-  add_label: string | null;
-  files: number;
-  size_bytes: number;
-  installed_version: string | null;
-  /** new | same | upgrade | downgrade | unknown */
-  relation: string;
-}
-
 /** What the backend reports about one install. */
 interface PluginInstallReport {
   id: string;
@@ -229,15 +212,12 @@ interface PluginUninstallReport {
 }
 
 /**
- * Install a plugin from a zip the user picked: read it, say what it is, then do it.
- *
- * The confirm is built from the archive itself, by the same code that would install
- * it, so what is offered and what lands cannot disagree — and an archive that is
- * older than the installed copy says so, because that is almost always not what
- * somebody meant.
+ * Install a plugin from a zip the user picked. The backend reads the archive and asks in a
+ * native dialog what it is: the same reading that would install it, so what is offered and
+ * what lands cannot disagree. It installs only on a yes there.
  */
 async function installFromArchive(): Promise<void> {
-  const { open, confirm } = await import("@tauri-apps/plugin-dialog");
+  const { open } = await import("@tauri-apps/plugin-dialog");
   const picked = await open({
     multiple: false,
     title: "a plugin archive",
@@ -245,44 +225,8 @@ async function installFromArchive(): Promise<void> {
   });
   if (typeof picked !== "string" || !picked) return;
 
-  const report = await safe("read the plugin archive", () =>
-    invoke<ArchiveReport>("floaty_inspect_plugin", { path: picked }),
-  );
-  if (!report) return;
-
-  const replaces = report.installed_version !== null;
-  const summary = [
-    `${report.name} v${report.version || "?"}  (${report.id})`,
-    report.author ? `by ${report.author}` : "",
-    report.description,
-    `${report.files} file(s), ${Math.max(1, Math.round(report.size_bytes / 1024))} KB, plugin api v${report.api_version}`,
-    replaces
-      ? `replaces the installed v${report.installed_version} — ${report.relation}`
-      : "not installed yet",
-    report.relation === "downgrade" ? "This archive is OLDER than the copy you have." : "",
-    report.relation === "same"
-      ? "Same version as the installed copy: this rewrites it as it is."
-      : "",
-  ]
-    .filter(Boolean)
-    .join("\n\n");
-
-  // Installing from an archive *is* the approval: this dialog is where the user
-  // sees what the code is, who wrote it and what it replaces. The backend records
-  // it, so the plain fact is worth a line here.
-  const go = await confirm(
-    `${summary}\n\nInstalling approves this plugin's code for your desktop. The approval is tied to these files: replacing them later asks again.`,
-    {
-      title: "floaty plugins",
-      kind: report.relation === "downgrade" ? "warning" : "info",
-      okLabel: replaces ? "replace" : "install",
-      cancelLabel: "cancel",
-    },
-  );
-  if (!go) return;
-
   const done = await safe("install plugin", () =>
-    invoke<PluginInstallReport>("floaty_install_plugin", { path: picked, replace: replaces }),
+    invoke<PluginInstallReport>("floaty_install_plugin", { path: picked }),
   );
   if (!done) return;
   say(
@@ -293,36 +237,13 @@ async function installFromArchive(): Promise<void> {
 }
 
 /**
- * Take a plugin off the desktop.
- *
- * Its floaties have to go with it — a record whose kind is no longer in the
- * manifest is drawn by a build that has no idea what it is — so the count is part
- * of the question rather than a surprise afterwards. The folder goes to the
- * Recycle Bin, so the answer is reversible.
+ * Take a plugin off the desktop. The backend asks, in a native dialog, whether its floaties
+ * go with it: a record whose kind is no longer in the manifest is drawn by a build that has
+ * no idea what it is, so the answer is the person's, not the page's.
  */
 async function removePlugin(entry: PluginManifestEntry): Promise<void> {
-  const { confirm } = await import("@tauri-apps/plugin-dialog");
-  const mine = widgets().filter((rec) => rec.kind === entry.id);
-  const body = [
-    `Remove the plugin "${entry.name}" (${entry.id} v${entry.version || "?"})?`,
-    mine.length
-      ? `Its ${mine.length} floatie(s) on the desktop go with it.`
-      : "Nothing of it is on the desktop.",
-    "The plugin folder goes to the Recycle Bin, so it can be restored from there.",
-  ].join("\n\n");
-  const yes = await confirm(body, {
-    title: "floaty plugins",
-    kind: "warning",
-    okLabel: "remove",
-    cancelLabel: "keep",
-  });
-  if (!yes) return;
-
   const done = await safe("remove plugin", () =>
-    invoke<PluginUninstallReport>("floaty_uninstall_plugin", {
-      id: entry.id,
-      removeWidgets: mine.length > 0,
-    }),
+    invoke<PluginUninstallReport>("floaty_uninstall_plugin", { id: entry.id }),
   );
   if (!done) return;
   say(`removed ${done.id} (${done.files} files, floaties and all)`);

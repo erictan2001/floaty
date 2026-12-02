@@ -306,9 +306,9 @@ async function firstRunGuard(root: HTMLElement): Promise<void> {
     choose.addEventListener("click", () => {
       void (async () => {
         try {
-          const { open } = await import("@tauri-apps/plugin-dialog");
-          const picked = await open({ directory: true, multiple: false });
-          if (typeof picked !== "string" || !picked) return;
+          // the native dialog is raised by the backend; the page only shows its answer
+          const picked = await invoke<string>("floaty_pick_root");
+          if (!picked) return;
           // shown, not stored: picking a folder here is not adopting it — the
           // Confirm button is the only thing that does that
           pending = picked;

@@ -124,7 +124,7 @@ answer comes from the environment, not the store`, or `first run: the root has n
 confirmed — the desktop waits for an answer`. `FLOATY_ROOT_CONFIRMED=0` is the other
 direction: it asks for the *unconfirmed* state on a machine that has already answered,
 which is how the screen itself gets probed. A probe that means to answer for good
-calls `floaty_confirm_root`, which is the real thing.
+calls `floaty_confirm_root` with the folder the desktop is already on (or with none, which confirms the stored one). A different folder has to come from the native dialog, `floaty_pick_root`, which a probe cannot click, so a probe never adopts one.
 
 The two page probes need none of this. `verify:panes` and `verify:palette` load
 `settings.html` and `index.html#/palette` from the dev server with the Tauri IPC

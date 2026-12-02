@@ -300,6 +300,8 @@ pub(crate) fn spawn_desktop_overlay(
         // creating a window is an activation unless it is told not to be; the
         // desktop layer must not take the foreground from the app the user is in
         .focused(false)
+        .on_navigation(is_app_url)
+        .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
         .build()?;
 
     place_on_screen(app, &win, screen);
@@ -401,6 +403,8 @@ pub(crate) fn spawn_top_overlay(app: &AppHandle, index: usize) -> tauri::Result<
         .skip_taskbar(true)
         .always_on_top(true)
         .focused(false)
+        .on_navigation(is_app_url)
+        .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
         .build()?;
 
     place_on_screen(app, &win, &screen);
@@ -414,6 +418,62 @@ pub(crate) fn spawn_top_overlay(app: &AppHandle, index: usize) -> tauri::Result<
     // and straight to the front: the band it has to win is the topmost one
     raise_top_layer(app);
     Ok(())
+}
+
+/// Whether a window may go to `url`: the app's own pages, and nothing else. Anything else is a
+/// way out of the app that CSP does not close, so it is refused. The dev server counts only in
+/// a debug build.
+pub(crate) fn is_app_url(url: &tauri::Url) -> bool {
+    match url.host_str() {
+        Some("tauri.localhost") => matches!(url.scheme(), "http" | "https"),
+        Some("localhost") => {
+            cfg!(debug_assertions) && url.scheme() == "http" && url.port() == Some(1420)
+        }
+        _ => false,
+    }
+}
+
+/// The hidden manager window. It is built here rather than in `tauri.conf.json` so that the
+/// navigation rule reaches it like every other window; it carries the display and sleep watch.
+pub(crate) fn create_manager(app: &AppHandle) -> tauri::Result<()> {
+    WebviewWindowBuilder::new(
+        app,
+        "manager",
+        WebviewUrl::App("index.html#/manager".into()),
+    )
+    .title("Floaty")
+    .inner_size(1.0, 1.0)
+    .transparent(true)
+    .decorations(false)
+    .resizable(false)
+    .skip_taskbar(true)
+    .visible(false)
+    .on_navigation(is_app_url)
+    .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
+    .build()?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod navigation_tests {
+    use super::*;
+
+    #[test]
+    fn a_window_may_only_go_to_the_apps_own_pages() {
+        let url = |text: &str| tauri::Url::parse(text).unwrap();
+        assert!(is_app_url(&url(
+            "http://tauri.localhost/index.html#/overlay"
+        )));
+        assert!(is_app_url(&url("https://tauri.localhost/settings.html")));
+        assert!(!is_app_url(&url("https://example.com/?d=secret")));
+        assert!(!is_app_url(&url("http://tauri.localhost.example/")));
+        assert!(!is_app_url(&url("about:blank")));
+        assert!(!is_app_url(&url("http://127.0.0.1:8080/")));
+        assert_eq!(
+            is_app_url(&url("http://localhost:1420/")),
+            cfg!(debug_assertions)
+        );
+    }
 }
 
 pub(crate) fn spawn_top_overlay_async(app: &AppHandle, index: usize) {
@@ -551,6 +611,8 @@ pub(crate) fn spawn_widget(app: &AppHandle, rec: &WidgetRecord) -> tauri::Result
         // desktop layer for everything by default; pin-on-top is a *layer* the
         // backend owns (see `spawn_top_overlay`), not a per-window flag
         .always_on_top(false)
+        .on_navigation(is_app_url)
+        .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
         .build()?;
     #[cfg(windows)]
     {
@@ -655,6 +717,8 @@ pub(crate) fn show_settings(app: &AppHandle) -> tauri::Result<()> {
         .decorations(true)
         .resizable(true)
         .skip_taskbar(false)
+        .on_navigation(is_app_url)
+        .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
         .build()?;
     log_line(
         app,

@@ -94,8 +94,42 @@ pub(crate) async fn floaty_scan_apps(app: AppHandle) -> Vec<DiscoveredApp> {
     let out = tauri::async_runtime::spawn_blocking(scan_apps_blocking)
         .await
         .unwrap_or_default();
+    remember_scanned(&out);
     log_line(&app, &format!("scan found {} apps", out.len()));
     out
+}
+
+/// The paths the last app scan returned. A launcher is only made from one of them, so the
+/// page cannot turn an arbitrary program into a floatie.
+static SCANNED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+
+fn remember_scanned(apps: &[DiscoveredApp]) {
+    let keys = apps.iter().map(|app| path_key(&app.path)).collect();
+    *SCANNED.lock().unwrap_or_else(|e| e.into_inner()) = Some(keys);
+}
+
+/// Whether `path` is one the last app scan returned.
+pub(crate) fn was_scanned(path: &str) -> bool {
+    SCANNED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|keys| keys.contains(&path_key(path)))
+}
+
+#[cfg(test)]
+mod scan_memory_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_program_the_last_scan_found_can_become_a_launcher() {
+        remember_scanned(&[DiscoveredApp {
+            name: "Notepad".into(),
+            path: r"C:\ProgramData\Start Menu\Notepad.lnk".into(),
+        }]);
+        assert!(was_scanned(r"c:/programdata/start menu/NOTEPAD.lnk"));
+        assert!(!was_scanned(r"C:\Users\me\Downloads\tool.exe"));
+    }
 }
 
 /// Parse ICO binary format directly in Rust and extract the largest embedded PNG frame if available

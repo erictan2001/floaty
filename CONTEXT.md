@@ -39,6 +39,10 @@ plugin's folder at the moment they agreed. Edit the files and the approval lapse
 given again. Built-ins are Floaty's own code and need none. (Code: `plugin_trust`,
 `plugin_approved`.)
 
+**native approval** - a yes or no that a plugin's install, approval or removal needs from the person, asked in a dialog the backend raises. The page starts the action and cannot answer the dialog. (Code: `native_confirm`.)
+
+**plugin source** - an outside address a plugin declares under `sources` in its manifest and reads with `api.source(name)`. Floaty fetches it, at most once per the source's `every`; the page never supplies the address. Not the *source* of a plugin's kinds, which is the word above. (Code: `plugin_source`.)
+
 **overlay** - the transparent, full-screen, always-at-the-bottom window per monitor that
 draws every floatie. One per screen; not the desktop itself.
 

@@ -153,7 +153,11 @@ fn set_approval(app: &AppHandle, id: &str, trusted: bool) -> Result<(), String> 
 /// installer's own write answer — deliberately weaker than the manifest id grammar,
 /// because a folder whose manifest was broken by hand is still a folder to remove.
 #[tauri::command]
-pub(crate) fn floaty_plugin_trust(id: String, trusted: bool, app: AppHandle) -> Result<(), String> {
+pub(crate) async fn floaty_plugin_trust(
+    id: String,
+    trusted: bool,
+    app: AppHandle,
+) -> Result<(), String> {
     if !plugins::is_plugin_folder_name(&id) {
         return Err(format!("'{id}' is not a plugin id"));
     }
@@ -163,6 +167,21 @@ pub(crate) fn floaty_plugin_trust(id: String, trusted: bool, app: AppHandle) -> 
     let dir = plugins_dir(&app).join(&id);
     if !dir.is_dir() {
         return Err(format!("{id} is not installed"));
+    }
+    if trusted {
+        // Approval is the dialog's yes. What is shown is read here, and what is approved is
+        // the folder exactly as it was shown.
+        let seen = plugin_install::folder_fingerprint(&dir)?;
+        let manifest = plugins::read_plugin(&dir)?;
+        let text = approval_text(&manifest);
+        if !native_confirm(&app, "floaty plugins", text, "approve", "cancel").await {
+            return Err(format!("{id} was not approved"));
+        }
+        if plugin_install::folder_fingerprint(&dir)? != seen {
+            return Err(format!(
+                "{id} changed while you were deciding; nothing was approved"
+            ));
+        }
     }
     set_approval(&app, &id, trusted)?;
     log_line(
@@ -221,6 +240,111 @@ pub(crate) fn reload_plugin_windows(app: &AppHandle) {
         .ok();
 }
 
+/// One native dialog at a time: a question waits until the one before it is answered.
+pub(crate) static DIALOG_GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// A yes-or-no question in a native dialog, asked by the backend. The page can start the
+/// action; it cannot answer the question, because it cannot click this.
+async fn native_confirm(app: &AppHandle, title: &str, text: String, yes: &str, no: &str) -> bool {
+    use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+    let app = app.clone();
+    let title = title.to_string();
+    let (yes, no) = (yes.to_string(), no.to_string());
+    tauri::async_runtime::spawn_blocking(move || {
+        let _one = DIALOG_GATE.lock().unwrap_or_else(|e| e.into_inner());
+        app.dialog()
+            .message(text)
+            .title(title)
+            .kind(MessageDialogKind::Info)
+            .buttons(MessageDialogButtons::OkCancelCustom(yes, no))
+            .blocking_show()
+    })
+    .await
+    .unwrap_or(false)
+}
+
+/// What a plugin may reach, in words a person can check before approving it. Built from the
+/// manifest here, so the page cannot give a different account of it.
+fn network_text(sources: &[String]) -> String {
+    if sources.is_empty() {
+        return "It declares no sources, so it cannot contact any address.".into();
+    }
+    let lines: Vec<String> = sources.iter().map(|s| format!("  {s}")).collect();
+    format!(
+        "Sources it will fetch. These are the only addresses it can contact:\n{}\nIt cannot send anything to any other address.",
+        lines.join("\n")
+    )
+}
+
+/// What approving a plugin's code means, read from its manifest.
+fn approval_text(plugin: &plugins::InstalledPlugin) -> String {
+    let sources: Vec<String> = plugin
+        .sources
+        .iter()
+        .map(plugins::describe_source)
+        .collect();
+    let mut parts = vec![format!(
+        "{} v{} ({})",
+        plugin.name, plugin.version, plugin.id
+    )];
+    if !plugin.author.is_empty() {
+        parts.push(format!("by {}", plugin.author));
+    }
+    parts.push(network_text(&sources));
+    parts.push(
+        "Its code runs inside floaty's windows, so it can see and change floaties on your desktop."
+            .into(),
+    );
+    parts.push("The approval is tied to these files: replacing them later asks again.".into());
+    parts.join("\n\n")
+}
+
+/// The install dialog: what the archive is, how it compares with the copy installed, and what
+/// it may reach.
+fn install_text(preview: &plugin_install::ArchiveReport) -> String {
+    let mut parts = vec![format!(
+        "{} v{} ({})",
+        preview.name, preview.version, preview.id
+    )];
+    if !preview.author.is_empty() {
+        parts.push(format!("by {}", preview.author));
+    }
+    if !preview.description.is_empty() {
+        parts.push(preview.description.clone());
+    }
+    parts.push(format!(
+        "{} file(s), {} KB, plugin api v{}",
+        preview.files,
+        (preview.size_bytes / 1024).max(1),
+        preview.api_version
+    ));
+    parts.push(match &preview.installed_version {
+        Some(old) => format!("replaces the installed v{old} — {}", preview.relation),
+        None => "not installed yet".to_string(),
+    });
+    if preview.relation == "downgrade" {
+        parts.push("This archive is OLDER than the copy you have.".into());
+    }
+    parts.push(network_text(&preview.sources));
+    parts.push(
+        "Installing approves this plugin's code for your desktop. The approval is tied to these \
+         files: replacing them later asks again."
+            .into(),
+    );
+    parts.join("\n\n")
+}
+
+/// The digest of what is on disk at `path`: an archive file, or a folder. The install dialog
+/// shows what was read, so the install must find the same bytes.
+fn file_digest(path: &std::path::Path) -> Result<String, String> {
+    if path.is_dir() {
+        return plugin_install::folder_fingerprint(path);
+    }
+    let bytes =
+        std::fs::read(path).map_err(|e| format!("{} could not be read: {e}", path.display()))?;
+    Ok(plugin_install::sha256_hex(&bytes))
+}
+
 /// Install a plugin from a `.zip` (or from a folder the user picked).
 ///
 /// The archive is unpacked and validated in a scratch folder before anything
@@ -230,15 +354,40 @@ pub(crate) fn reload_plugin_windows(app: &AppHandle) {
 #[tauri::command]
 pub(crate) async fn floaty_install_plugin(
     path: String,
-    replace: bool,
     app: AppHandle,
 ) -> Result<plugin_install::PluginInstall, String> {
     let archive = std::path::PathBuf::from(&path);
     let dir = plugins_dir(&app);
+    // What is offered is read by the code that would install it, and the install goes ahead
+    // only if the person says yes to that reading of that same file.
+    let preview = {
+        let (archive, dir) = (archive.clone(), dir.clone());
+        tauri::async_runtime::spawn_blocking(move || {
+            plugin_install::inspect_archive(&archive, &dir)
+        })
+        .await
+        .map_err(|e| e.to_string())??
+    };
+    let seen = file_digest(&archive)?;
+    let replaces = preview.installed_version.is_some();
+    let go = native_confirm(
+        &app,
+        "floaty plugins",
+        install_text(&preview),
+        if replaces { "replace" } else { "install" },
+        "cancel",
+    )
+    .await;
+    if !go {
+        return Err(format!("{} was not installed", preview.id));
+    }
+    if file_digest(&archive)? != seen {
+        return Err("the archive changed while you were deciding; nothing was installed".into());
+    }
     // Unpacking runs PowerShell and copies files: off the main thread, like
     // every other command that touches the disk for a second.
     let report = tauri::async_runtime::spawn_blocking(move || {
-        plugin_install::install_archive(&archive, &dir, replace)
+        plugin_install::install_archive(&archive, &dir, replaces)
     })
     .await
     .map_err(|e| e.to_string())??;
@@ -302,32 +451,14 @@ pub(crate) async fn floaty_install_plugin(
     Ok(report)
 }
 
-/// What a plugin archive would do, without doing it.
-///
-/// The install confirm is built on this: an archive is described by the same code
-/// that would install it, so what is offered and what lands cannot disagree.
-#[tauri::command]
-pub(crate) async fn floaty_inspect_plugin(
-    path: String,
-    app: AppHandle,
-) -> Result<plugin_install::ArchiveReport, String> {
-    let archive = std::path::PathBuf::from(&path);
-    let dir = plugins_dir(&app);
-    tauri::async_runtime::spawn_blocking(move || plugin_install::inspect_archive(&archive, &dir))
-        .await
-        .map_err(|e| e.to_string())?
-}
-
 /// Take a plugin off the desktop, folder and all.
 ///
-/// `remove_widgets` is the second half of a question, never an assumption: a plugin
-/// with floaties on the desktop cannot simply vanish, because its records would
-/// then be drawn by a build that has no idea what they are. So the caller asks —
-/// "remove its 3 floaties too?" — and either answer is honest.
+/// A plugin with floaties on the desktop cannot simply vanish, because its records would
+/// then be drawn by a build that has no idea what they are. So the native dialog says how
+/// many floaties go with it, and the person answers that question too.
 #[tauri::command]
 pub(crate) async fn floaty_uninstall_plugin(
     id: String,
-    remove_widgets: bool,
     app: AppHandle,
 ) -> Result<plugin_install::PluginUninstall, String> {
     // Floaty's own widgets come first: "you cannot remove this one" is a more
@@ -346,11 +477,28 @@ pub(crate) async fn floaty_uninstall_plugin(
             .map(|rec| rec.id.clone())
             .collect()
     });
-    if !widgets.is_empty() && !remove_widgets {
-        return Err(format!(
-            "{} floatie(s) of that kind are on the desktop — remove them with it, or none",
+    let mut question = vec![format!("Remove the plugin \"{id}\"?")];
+    question.push(if widgets.is_empty() {
+        "Nothing of it is on the desktop.".to_string()
+    } else {
+        format!(
+            "Its {} floatie(s) on the desktop go with it.",
             widgets.len()
-        ));
+        )
+    });
+    question.push(
+        "The plugin folder goes to the Recycle Bin, so it can be restored from there.".into(),
+    );
+    if !native_confirm(
+        &app,
+        "floaty plugins",
+        question.join("\n\n"),
+        "remove",
+        "keep",
+    )
+    .await
+    {
+        return Err(format!("{id} was kept"));
     }
 
     let dir = plugins_dir(&app);
@@ -454,6 +602,11 @@ pub(crate) fn floaty_add_launcher(
 ) -> Result<WidgetRecord, String> {
     if path.trim().is_empty() {
         return Err("empty path".into());
+    }
+    // A launcher is only made from a program the app scan found, never from a path the page
+    // names.
+    if !was_scanned(&path) {
+        return Err("that program is not one the app scan found".into());
     }
     // App icons live in the pointed root like everything else: the launcher gets
     // a shortcut file there (a copy when the app is already floated through one,

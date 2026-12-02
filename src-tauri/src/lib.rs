@@ -63,6 +63,9 @@ pub(crate) use app_discovery_launch::*;
 mod plugin_commands;
 pub(crate) use plugin_commands::*;
 
+mod plugin_source;
+pub(crate) use plugin_source::*;
+
 mod folders;
 pub(crate) use folders::*;
 
@@ -193,6 +196,12 @@ pub fn run() {
                 })
                 .build(),
         )
+        // Drops the webview itself handles; native_drop records the ones it takes.
+        .on_webview_event(|_, event| {
+            if let tauri::WebviewEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) = event {
+                remember_drop(paths);
+            }
+        })
         .manage(store::new_state())
         .setup(|app| {
             let _ = SHARED_APP.set(app.handle().clone());
@@ -200,6 +209,7 @@ pub fn run() {
             // at with an asset url. Install the folder here, before any resolver
             // runs: the resolver works on threads that have no AppHandle.
             icons::set_dir(icons_dir(app.handle()));
+            create_manager(app.handle())?;
             // the hidden manager window outlives the overlay: it is the most
             // stable place to hang the display-state notification
             if let Some(m) = app.get_webview_window("manager") {
@@ -508,12 +518,12 @@ pub fn run() {
             floaty_open_plugins_dir,
             floaty_rescan_plugins,
             floaty_install_plugin,
-            floaty_inspect_plugin,
             floaty_uninstall_plugin,
             floaty_set_plugin_enabled,
             floaty_get_settings,
             floaty_set_settings,
             floaty_root_guard,
+            floaty_pick_root,
             floaty_confirm_root,
             floaty_scan_apps,
             floaty_add_launcher,
@@ -536,6 +546,7 @@ pub fn run() {
             floaty_diagnostics,
             floaty_open_log_folder,
             floaty_plugin_trust,
+            floaty_source,
             floaty_notify,
             floaty_rehome_floaties,
             floaty_desktop_rect,
@@ -551,7 +562,7 @@ pub fn run() {
             floaty_sysmon_stop,
             floaty_sysmon_set_interval,
             floaty_sysmon_history,
-            floaty_sysmon_status
+            floaty_sysmon_status,
         ])
         .build(tauri::generate_context!())
         .expect("error while building floaty")

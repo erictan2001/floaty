@@ -431,6 +431,10 @@ pub(crate) fn floaty_launch_target(target: String, app: AppHandle) -> Result<(),
     if target.trim().is_empty() {
         return Err("empty target".into());
     }
+    // A folder launches what the desktop holds, and nothing else.
+    if !store::with(&app, |s| held_targets(s.iter()).contains(&target)) {
+        return Err("that is not an item of the desktop".into());
+    }
     log_line(&app, "launch target from folder");
     launch_target(&app, &target)
 }

@@ -1,0 +1,16 @@
+{
+  "id": "zen",
+  "name": "Zen",
+  "description": "A line from GitHub's Zen, fetched from the internet every few minutes. The one outside request a plugin may make: its address is declared in this file, and Floaty fetches it, never the widget.",
+  "version": "1.0.0",
+  "author": "floaty examples",
+  "apiVersion": 3,
+  "entry": "index.js",
+  "size": { "w": 260, "h": 120 },
+  "resizable": true,
+  "minSize": { "w": 170, "h": 90 },
+  "maxSize": { "w": 560, "h": 300 },
+  "addLabel": "+ zen",
+  "layoutPriority": 7,
+  "sources": [{ "name": "zen", "url": "https://api.github.com/zen", "every": 300 }]
+}

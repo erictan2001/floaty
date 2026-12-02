@@ -76,3 +76,50 @@ pub(crate) fn allow_asset_path(app: &AppHandle, path_str: &str) {
         allow_asset_directory(app, std::path::Path::new(trimmed));
     }
 }
+
+/// A path as Windows compares it: separators unified, no trailing separator, lowercase.
+pub(crate) fn path_key(path: &str) -> String {
+    path.trim()
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase()
+}
+
+/// Whether `path` is `root` or something inside it. A `..` segment is refused outright: it
+/// is how a path that starts inside a folder ends up somewhere else.
+pub(crate) fn under_root(path: &str, root: &str) -> bool {
+    let (p, r) = (path_key(path), path_key(root));
+    if r.is_empty() || p.split('\\').any(|segment| segment == "..") {
+        return false;
+    }
+    p == r || p.starts_with(&format!("{r}\\"))
+}
+
+/// Whether two paths name the same folder or file, as Windows would compare them.
+pub(crate) fn same_path(a: &str, b: &str) -> bool {
+    let (a, b) = (path_key(a), path_key(b));
+    !a.is_empty() && a == b
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_path_is_under_a_root_only_when_it_is_inside_it() {
+        let root = r"C:\Users\me\Live2D";
+        assert!(under_root(r"C:\Users\me\Live2D\hiyori\model3.json", root));
+        assert!(under_root(r"c:/users/ME/live2d/x.json", root));
+        assert!(!under_root(r"C:\Users\me\Live2D-old\x.json", root));
+        assert!(!under_root(r"C:\Users\me\Documents\x.json", root));
+        assert!(!under_root(r"C:\Users\me\Live2D\..\secret.json", root));
+        assert!(!under_root(r"C:\Users\me\Live2D\x.json", ""));
+    }
+
+    #[test]
+    fn two_paths_name_the_same_folder_when_windows_would_agree() {
+        assert!(same_path(r"C:\Users\me\Desktop\", "c:/users/ME/desktop"));
+        assert!(!same_path(r"C:\Users\me\Desktop", r"C:\Users\me\Documents"));
+        assert!(!same_path("", ""));
+    }
+}

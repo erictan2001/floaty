@@ -44,6 +44,8 @@ export interface PluginManifestEntry {
   author: string;
   /** The plugin contract this kind was written against. */
   api_version: number;
+  /** The names of the sources the plugin declares. Their addresses stay in Rust. */
+  sources: string[];
   /**
    * Whether the user has approved this code. Built-ins always are. An installed
    * plugin is approved when it is installed from an archive, or from the Plugins

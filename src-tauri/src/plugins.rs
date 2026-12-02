@@ -20,6 +20,7 @@
 //! lists disagree, and the tests below pin the invariants of this table.
 
 use serde::{Deserialize, Serialize};
+use std::net::IpAddr;
 
 /// What a widget kind needs on top of the plain contract when it stands for a
 /// file, folder or shortcut on disk: where its path lives in the record data,
@@ -103,6 +104,7 @@ impl PluginDef {
             author: String::new(),
             api_version: PLUGIN_API_VERSION,
             trusted: true,
+            sources: Vec::new(),
         }
     }
 }
@@ -258,9 +260,10 @@ pub fn find(kind: &str) -> Option<&'static PluginDef> {
 /// The plugin format this build understands; `apiVersion` in `plugin.json`.
 ///
 /// Additive: 2 adds the notification, timer and event members to the widget api,
-/// and a manifest that says 1 still loads with exactly the old surface. Bumping
-/// this is how a *plugin* can tell which build it is running on.
-pub const PLUGIN_API_VERSION: u32 = 2;
+/// and a manifest that says 1 still loads with exactly the old surface. 3 adds
+/// `api.source` and the `sources` a manifest declares. Bumping this is how a
+/// *plugin* can tell which build it is running on.
+pub const PLUGIN_API_VERSION: u32 = 3;
 
 /// The oldest `apiVersion` still accepted.
 pub const PLUGIN_API_MIN: u32 = 1;
@@ -270,6 +273,27 @@ pub const PLUGINS_DIR_NAME: &str = "plugins";
 
 /// Priority of the icon/folder grid: anything hand-placed sorts before it.
 pub const DEFAULT_LAYOUT_PRIORITY: i32 = 10;
+
+/// An address a plugin may ask Floaty to fetch, declared in its manifest. The page can name
+/// it by `name` and never change it: the address is what the approval showed.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PluginSource {
+    pub name: String,
+    pub url: String,
+    /// How often the address is fetched at most, in seconds.
+    pub every_secs: u64,
+}
+
+/// One source as a person reads it in an approval: its address and how often it is fetched.
+pub fn describe_source(source: &PluginSource) -> String {
+    let every = source.every_secs;
+    let cadence = if every.is_multiple_of(60) {
+        format!("{} min", every / 60)
+    } else {
+        format!("{every} s")
+    };
+    format!("{} (every {cadence})", source.url)
+}
 
 /// A plugin installed by the user: the same facts as a built-in, read from
 /// `<plugins dir>/<id>/plugin.json` at startup instead of compiled in. The
@@ -293,6 +317,8 @@ pub struct InstalledPlugin {
     pub desktop_item: Option<PluginDesktopItem>,
     pub add_label: Option<String>,
     pub layout_priority: i32,
+    /// The addresses this plugin may fetch (`sources` in plugin.json).
+    pub sources: Vec<PluginSource>,
     /// Absolute path of the module the windows import.
     pub entry: std::path::PathBuf,
 }
@@ -409,6 +435,7 @@ pub fn manifest(disabled: &[String], approved: impl Fn(&str) -> bool) -> Vec<Plu
             author: p.author.clone(),
             api_version: p.api_version,
             trusted: approved(&p.id),
+            sources: p.sources.iter().map(|s| s.name.clone()).collect(),
         });
     }
     out
@@ -658,6 +685,7 @@ pub fn read_plugin(dir: &std::path::Path) -> Result<InstalledPlugin, String> {
     }
 
     let desktop_item = parse_desktop_item(&json, &name)?;
+    let sources = validate_sources(&json, api)?;
 
     Ok(InstalledPlugin {
         name,
@@ -694,9 +722,119 @@ pub fn read_plugin(dir: &std::path::Path) -> Result<InstalledPlugin, String> {
             .get("layoutPriority")
             .and_then(|v| v.as_i64())
             .unwrap_or(DEFAULT_LAYOUT_PRIORITY as i64) as i32,
+        sources,
         entry,
         id,
     })
+}
+
+/// The most sources one plugin may declare.
+const MAX_SOURCES: usize = 8;
+
+/// Read `sources` from a manifest: named, fixed https addresses, each with how often it may
+/// be fetched. Fixed here, so the page can ask for a source by name but never choose where
+/// the request goes.
+fn validate_sources(json: &serde_json::Value, api: u32) -> Result<Vec<PluginSource>, String> {
+    let Some(raw) = json.get("sources") else {
+        return Ok(Vec::new());
+    };
+    let list = raw.as_array().ok_or("sources must be a list")?;
+    if list.is_empty() {
+        return Ok(Vec::new());
+    }
+    if api < 3 {
+        return Err("sources needs \"apiVersion\": 3".into());
+    }
+    if list.len() > MAX_SOURCES {
+        return Err(format!(
+            "a plugin may declare at most {MAX_SOURCES} sources"
+        ));
+    }
+    let mut out: Vec<PluginSource> = Vec::new();
+    for entry in list {
+        let name = entry
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        if !valid_source_name(name) {
+            return Err(format!(
+                "source name {name:?} must be 1 to 32 of a-z, 0-9, '-' or '_'"
+            ));
+        }
+        if out.iter().any(|s| s.name == name) {
+            return Err(format!("source {name} is declared twice"));
+        }
+        let url = entry
+            .get("url")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        valid_source_url(url).map_err(|why| format!("source {name}: {why}"))?;
+        let every = entry
+            .get("every")
+            .and_then(|v| v.as_u64())
+            .ok_or_else(|| format!("source {name}: every must be whole seconds"))?;
+        if !(60..=86_400).contains(&every) {
+            return Err(format!("source {name}: every must be 60 to 86400 seconds"));
+        }
+        out.push(PluginSource {
+            name: name.to_string(),
+            url: url.to_string(),
+            every_secs: every,
+        });
+    }
+    Ok(out)
+}
+
+fn valid_source_name(name: &str) -> bool {
+    (1..=32).contains(&name.len())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+}
+
+/// The rule for a source address: https, a lowercase domain name with a dot, no user name,
+/// no port but 443, no fragment, no IP address and no `localhost`. What can be reached is
+/// decided here; what is reached on the day is still checked by `plugin_source`.
+fn valid_source_url(url: &str) -> Result<(), &'static str> {
+    let rest = url
+        .strip_prefix("https://")
+        .ok_or("the address must start with https://")?;
+    if url.len() > 2048 || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("the address has spaces or control characters");
+    }
+    if url.contains('#') {
+        return Err("the address must not have a fragment");
+    }
+    let authority = rest.split(['/', '?']).next().unwrap_or_default();
+    if authority.contains('@') {
+        return Err("the address must not carry a user name");
+    }
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (authority, None),
+    };
+    if port.is_some_and(|p| p != "443") {
+        return Err("the only port allowed is 443");
+    }
+    if host.starts_with('[') || host.parse::<IpAddr>().is_ok() {
+        return Err("use a domain name, not an IP address");
+    }
+    if host != host.to_ascii_lowercase() {
+        return Err("the host name must be lowercase");
+    }
+    let plain_domain = host.contains('.')
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        });
+    if !plain_domain {
+        return Err("the host name is not a plain domain name");
+    }
+    Ok(())
 }
 
 fn valid_id(id: &str) -> bool {
@@ -783,10 +921,18 @@ pub fn install_from(dir: &std::path::Path) -> (Vec<InstalledPlugin>, Vec<String>
 /// single name has one caller, and a caller that wanted one should not have to
 /// unwrap a list to get it.
 fn label(plugin: &InstalledPlugin) -> String {
-    if plugin.version.is_empty() {
+    let name = if plugin.version.is_empty() {
         plugin.id.clone()
     } else {
         format!("{} v{}", plugin.id, plugin.version)
+    };
+    if plugin.api_version < PLUGIN_API_VERSION {
+        format!(
+            "{name} (apiVersion {} still loads; this build is {PLUGIN_API_VERSION})",
+            plugin.api_version
+        )
+    } else {
+        name
     }
 }
 
@@ -828,6 +974,8 @@ pub struct PluginInfo {
     /// Plugins tab afterwards, and its widgets do not mount until then. Stamped by
     /// the command, because only it has the settings to compare fingerprints with.
     pub trusted: bool,
+    /// The names of the sources the plugin declares. The addresses stay in Rust.
+    pub sources: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -996,6 +1144,90 @@ mod tests {
         assert_eq!(note["max_size"], serde_json::json!([1400.0, 1400.0]));
         assert_eq!(note["source"], "builtin");
         assert!(note["entry"].is_null());
+        assert_eq!(note["sources"], serde_json::json!([]));
+    }
+
+    // ---------- sources ----------
+
+    #[test]
+    fn a_source_address_must_be_a_fixed_public_https_domain() {
+        for url in [
+            "https://api.github.com/zen",
+            "https://feeds.example.org:443/rss.xml?lang=en",
+        ] {
+            assert!(valid_source_url(url).is_ok(), "{url} should be accepted");
+        }
+        for url in [
+            "http://api.example.com/",
+            "https://user@api.example.com/",
+            "https://API.example.com/",
+            "https://localhost/x",
+            "https://127.0.0.1/",
+            "https://[::1]/",
+            "https://example.com:8443/",
+            "https://example.com/#fragment",
+            "https://nodot/",
+            "https://-bad.example.com/",
+            "https://example .com/",
+            "https:///path",
+        ] {
+            assert!(valid_source_url(url).is_err(), "{url} should be refused");
+        }
+    }
+
+    #[test]
+    fn a_source_has_a_name_a_cadence_and_a_version_that_allows_it() {
+        let manifest = |sources: &str, api: u32| serde_json::json!({ "apiVersion": api, "sources": serde_json::from_str::<serde_json::Value>(sources).unwrap() });
+        let good = manifest(
+            r#"[{"name":"zen","url":"https://api.github.com/zen","every":300}]"#,
+            3,
+        );
+        let parsed = validate_sources(&good, 3).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].every_secs, 300);
+        assert_eq!(
+            describe_source(&parsed[0]),
+            "https://api.github.com/zen (every 5 min)"
+        );
+
+        let no_version = manifest(
+            r#"[{"name":"zen","url":"https://api.github.com/zen","every":300}]"#,
+            2,
+        );
+        assert!(validate_sources(&no_version, 2)
+            .unwrap_err()
+            .contains("\"apiVersion\": 3"));
+        // an empty list uses nothing, so it asks nothing of the version
+        assert!(validate_sources(&manifest("[]", 2), 2).unwrap().is_empty());
+
+        for bad in [
+            r#"[{"name":"Zen","url":"https://api.github.com/zen","every":300}]"#,
+            r#"[{"name":"zen","url":"https://api.github.com/zen","every":30}]"#,
+            r#"[{"name":"zen","url":"https://api.github.com/zen","every":1.5}]"#,
+            r#"[{"name":"zen","url":"https://api.github.com/zen"}]"#,
+            r#"[{"name":"zen","url":"https://api.github.com/zen","every":300},{"name":"zen","url":"https://api.github.com/x","every":300}]"#,
+        ] {
+            assert!(
+                validate_sources(&manifest(bad, 3), 3).is_err(),
+                "{bad} should be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn a_plugin_declares_at_most_eight_sources() {
+        let entry = |i: usize| serde_json::json!({ "name": format!("s{i}"), "url": "https://api.github.com/zen", "every": 300 });
+        let eight: Vec<_> = (0..8).map(entry).collect();
+        let nine: Vec<_> = (0..9).map(entry).collect();
+        assert_eq!(
+            validate_sources(&serde_json::json!({ "sources": eight }), 3)
+                .unwrap()
+                .len(),
+            8
+        );
+        assert!(validate_sources(&serde_json::json!({ "sources": nine }), 3)
+            .unwrap_err()
+            .contains("at most 8"));
     }
 
     // ---------- user-installed plugins ----------
@@ -1311,7 +1543,10 @@ mod tests {
 
         let (accepted, rejected) = install_from(root.path());
         // the data is data — an id is an id, and the line a log shows is derived from it
-        assert_eq!(labels(&accepted), vec!["countdown v1.2.0"]);
+        assert_eq!(
+            labels(&accepted),
+            vec!["countdown v1.2.0 (apiVersion 1 still loads; this build is 3)"]
+        );
         assert_eq!(accepted[0].id, "countdown");
         assert_eq!(accepted[0].version, "1.2.0");
         assert_eq!(rejected.len(), 1);

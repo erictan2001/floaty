@@ -50,6 +50,83 @@ pub(crate) fn folder_under(
     })
 }
 
+/// How long the paths of a drop stay good for `floaty_drop_paths`. A drop is the person's act,
+/// and the page has a moment to act on it; a path it names later is not one.
+const DROP_WINDOW: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The most drops remembered at once; the oldest is forgotten first.
+const DROP_MEMORY: usize = 256;
+
+/// The paths the person dropped or pasted, and when.
+static DROPS: std::sync::Mutex<Vec<(std::time::Instant, std::path::PathBuf)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Remember the paths of a drop (or a paste) the person just made.
+pub(crate) fn remember_drop(paths: &[std::path::PathBuf]) {
+    let now = std::time::Instant::now();
+    let mut drops = DROPS.lock().unwrap_or_else(|e| e.into_inner());
+    drops.retain(|(at, _)| now.duration_since(*at) < DROP_WINDOW);
+    drops.extend(paths.iter().map(|p| (now, p.clone())));
+    let excess = drops.len().saturating_sub(DROP_MEMORY);
+    drops.drain(..excess);
+}
+
+/// The paths in `asked` that a recent drop named, spelled as the drop spelled them.
+fn taken_from_drop(asked: &[String]) -> Vec<String> {
+    let drops = DROPS.lock().unwrap_or_else(|e| e.into_inner());
+    matching_drops(&drops, std::time::Instant::now(), asked)
+}
+
+/// The rule behind `taken_from_drop`, with the clock and the memory handed in.
+fn matching_drops(
+    drops: &[(std::time::Instant, std::path::PathBuf)],
+    now: std::time::Instant,
+    asked: &[String],
+) -> Vec<String> {
+    let fresh: Vec<String> = drops
+        .iter()
+        .filter(|(at, _)| now.duration_since(*at) < DROP_WINDOW)
+        .map(|(_, p)| p.to_string_lossy().into_owned())
+        .collect();
+    asked
+        .iter()
+        .filter_map(|wanted| {
+            fresh
+                .iter()
+                .find(|known| path_key(known) == path_key(wanted))
+                .cloned()
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod drop_memory_tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn only_a_recent_drop_can_be_taken_and_it_is_taken_as_dropped() {
+        let now = Instant::now();
+        let drops = vec![
+            (
+                now - Duration::from_secs(60),
+                PathBuf::from(r"C:\Users\me\secret.txt"),
+            ),
+            (now, PathBuf::from(r"C:\Users\me\Desktop\Note.txt")),
+        ];
+        let asked = vec![
+            r"c:/users/ME/desktop/note.txt".to_string(),
+            r"C:\Users\me\secret.txt".to_string(),
+            r"C:\Windows\System32\calc.exe".to_string(),
+        ];
+        assert_eq!(
+            matching_drops(&drops, now, &asked),
+            vec![r"C:\Users\me\Desktop\Note.txt".to_string()]
+        );
+    }
+}
+
 /// Files dropped onto the desktop from outside floaty — Explorer, another app, or a paste.
 ///
 /// Where they land is where they were dropped: on a folder floatie means *into* that
@@ -68,7 +145,12 @@ pub(crate) fn floaty_drop_paths(
     app: AppHandle,
 ) -> Result<String, String> {
     let root = files_root_dir(&app).ok_or("no folder is being watched")?;
-    let incoming: Vec<std::path::PathBuf> = paths
+    // Only what the person dropped or pasted counts: a path the page merely names does not.
+    let dropped = taken_from_drop(&paths);
+    if dropped.is_empty() {
+        return Err("nothing was dropped or pasted onto the desktop".into());
+    }
+    let incoming: Vec<std::path::PathBuf> = dropped
         .iter()
         .map(std::path::PathBuf::from)
         .filter(|p| p.exists())
@@ -252,6 +334,8 @@ pub(crate) fn floaty_clipboard_paste(x: i32, y: i32, app: AppHandle) -> Result<S
     if paths.is_empty() {
         return Err("the clipboard has no files (or a path) on it".into());
     }
+    // The clipboard is the person's own: pasting is what they asked for, so its files count.
+    remember_drop(&paths);
     let report = floaty_drop_paths(
         paths
             .iter()

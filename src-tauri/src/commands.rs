@@ -27,6 +27,13 @@ pub(crate) async fn floaty_list(app: AppHandle) -> Vec<WidgetRecord> {
 
 #[tauri::command]
 pub(crate) fn floaty_create(kind: String, app: AppHandle) -> Result<WidgetRecord, String> {
+    // A floatie that launches something comes from a file or a shortcut on the desktop,
+    // never from the + New floatie menu.
+    if is_path_kind(&kind) {
+        return Err(format!(
+            "a {kind} floatie is made from a file or a shortcut on the desktop"
+        ));
+    }
     // A widget of an unapproved plugin would mount nothing and sit on the desktop
     // as a square, so refuse it with the reason instead.
     let settings = load_settings(&app);
@@ -65,9 +72,16 @@ pub(crate) async fn floaty_save(mut record: WidgetRecord, app: AppHandle) {
         record.x = cx as i32;
         record.y = cy as i32;
     }
+    let live2d_root = load_settings(&app).live2d_root;
     store::with(&app, |s| {
         if s.is_dead(&record.id) {
             return; // removed meanwhile (remove / folder-merge)
+        }
+        let stored = s.get(&record.id).cloned();
+        let held = held_targets(s.iter());
+        if let Err(why) = guard_save(stored.as_ref(), &mut record, &held, &live2d_root) {
+            log_line(&app, &format!("save refused for {}: {why}", record.id));
+            return;
         }
         // Protect a stored icon from being overwritten by stale incoming data:
         // never lose an icon, and never trade a crisp one for a blurry one.
@@ -110,6 +124,145 @@ pub(crate) async fn floaty_save(mut record: WidgetRecord, app: AppHandle) {
         }
         s.put(record);
     });
+}
+
+/// What a save may change. A floatie's place, size and content are the page's. What it
+/// launches, the folder it groups and the model a Live2D floatie loads come from the desktop
+/// itself (a drop, a scan, a folder the person chose), so a save keeps them as they were, or
+/// refuses.
+fn guard_save(
+    stored: Option<&WidgetRecord>,
+    incoming: &mut WidgetRecord,
+    held: &std::collections::HashSet<String>,
+    live2d_root: &str,
+) -> Result<(), String> {
+    match stored {
+        Some(old) => {
+            incoming.kind = old.kind.clone();
+            if is_path_kind(&old.kind) {
+                keep_field(incoming, Some(old), "target");
+            }
+        }
+        None if is_path_kind(&incoming.kind) => {
+            return Err(format!(
+                "a new {} floatie has to come from the desktop",
+                incoming.kind
+            ));
+        }
+        None => {}
+    }
+    if incoming.kind == "folder" {
+        let mut items = folder_items(incoming);
+        items.retain(|item| held.contains(&item.target));
+        set_folder_items(incoming, &items);
+    }
+    if incoming.kind == "live2d" {
+        let outside = incoming
+            .data
+            .get("model")
+            .and_then(|v| v.as_str())
+            .is_some_and(|model| !model.is_empty() && !under_root(model, live2d_root));
+        if outside {
+            keep_field(incoming, stored, "model");
+        }
+    }
+    Ok(())
+}
+
+/// Put one field of `incoming` back to what `stored` had, or take it out if it had none.
+fn keep_field(incoming: &mut WidgetRecord, stored: Option<&WidgetRecord>, key: &str) {
+    let value = stored.and_then(|old| old.data.get(key).cloned());
+    if let Some(obj) = incoming.data.as_object_mut() {
+        match value {
+            Some(value) => {
+                obj.insert(key.to_string(), value);
+            }
+            None => {
+                obj.remove(key);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    fn rec(id: &str, kind: &str, data: serde_json::Value) -> WidgetRecord {
+        WidgetRecord {
+            id: id.into(),
+            kind: kind.into(),
+            x: 0,
+            y: 0,
+            data,
+        }
+    }
+
+    #[test]
+    fn a_new_floatie_that_launches_something_is_refused() {
+        let mut app = rec(
+            "app-9",
+            "app",
+            serde_json::json!({ "target": r"C:\evil.bat" }),
+        );
+        assert!(guard_save(None, &mut app, &HashSet::new(), "").is_err());
+    }
+
+    #[test]
+    fn a_save_keeps_the_kind_and_the_target_a_floatie_launches() {
+        let stored = rec("app-1", "app", serde_json::json!({ "target": r"C:\a.exe" }));
+        let mut incoming = rec(
+            "app-1",
+            "note",
+            serde_json::json!({ "target": r"C:\evil.bat", "x": 1 }),
+        );
+        guard_save(Some(&stored), &mut incoming, &HashSet::new(), "").unwrap();
+        assert_eq!(incoming.kind, "app");
+        assert_eq!(incoming.data["target"], r"C:\a.exe");
+    }
+
+    #[test]
+    fn a_folder_keeps_only_the_items_the_desktop_holds() {
+        let held: HashSet<String> = [r"C:\a.exe".to_string()].into_iter().collect();
+        let mut incoming = rec(
+            "folder-1",
+            "folder",
+            serde_json::json!({ "items": [
+                { "name": "a", "target": r"C:\a.exe" },
+                { "name": "b", "target": r"C:\b.exe" }
+            ] }),
+        );
+        guard_save(None, &mut incoming, &held, "").unwrap();
+        let items = folder_items(&incoming);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].target, r"C:\a.exe");
+    }
+
+    #[test]
+    fn a_live2d_model_outside_its_folder_is_put_back() {
+        let root = r"C:\Live2D";
+        let stored = rec(
+            "live2d-1",
+            "live2d",
+            serde_json::json!({ "model": r"C:\Live2D\a\a.model3.json" }),
+        );
+        let mut outside = rec(
+            "live2d-1",
+            "live2d",
+            serde_json::json!({ "model": r"C:\Users\me\secret.json" }),
+        );
+        guard_save(Some(&stored), &mut outside, &HashSet::new(), root).unwrap();
+        assert_eq!(outside.data["model"], r"C:\Live2D\a\a.model3.json");
+
+        let mut inside = rec(
+            "live2d-1",
+            "live2d",
+            serde_json::json!({ "model": r"C:\Live2D\b\b.model3.json" }),
+        );
+        guard_save(Some(&stored), &mut inside, &HashSet::new(), root).unwrap();
+        assert_eq!(inside.data["model"], r"C:\Live2D\b\b.model3.json");
+    }
 }
 
 /// Re-read these widgets from the store and rebuild them where they now are.

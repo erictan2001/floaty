@@ -1082,6 +1082,8 @@ dependencies = [
 name = "floaty"
 version = "0.3.0"
 dependencies = [
+ "reqwest",
+ "rustls",
  "serde",
  "serde_json",
  "sha2",

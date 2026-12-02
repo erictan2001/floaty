@@ -96,6 +96,8 @@ Floaty is Windows-only and built with heavy AI assistance; both are stated plain
 [Working on Floaty](docs/DEVELOPING.md#built-with-ai), along with the list of things
 it does not do yet.
 
+Floaty makes two kinds of outside request: the update check, which runs when you press its button, and the addresses a plugin declares and you approve. There is no telemetry. [The details are in CONCEPTS](docs/CONCEPTS.md#outside-requests).
+
 ## License
 
 See [LICENSE](LICENSE).

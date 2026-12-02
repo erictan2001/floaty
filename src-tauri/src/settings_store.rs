@@ -217,13 +217,48 @@ pub(crate) fn floaty_root_guard(root: String, app: AppHandle) -> RootGuard {
 /// of pointing at it from the settings window. The flag is set whatever the answer was
 /// about the folder — "there is nothing in it yet" is still an answer, and the next
 /// root the user picks is a *change*, which warns and proceeds rather than blocking.
+/// The folder the first-run screen picked in the native dialog. `floaty_confirm_root` adopts
+/// only that folder, or the one already stored, so the page cannot name a desktop folder.
+static PICKED_ROOT: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+/// Ask for the desktop's folder in a native dialog. The answer is only shown on the first-run
+/// screen: nothing is adopted until `floaty_confirm_root`.
 #[tauri::command]
-pub(crate) fn floaty_confirm_root(root: String, app: AppHandle) -> RootGuard {
+pub(crate) async fn floaty_pick_root(app: AppHandle) -> String {
+    use tauri_plugin_dialog::DialogExt;
+    let picked = tauri::async_runtime::spawn_blocking(move || {
+        let _one = crate::DIALOG_GATE.lock().unwrap_or_else(|e| e.into_inner());
+        app.dialog()
+            .file()
+            .blocking_pick_folder()
+            .and_then(|folder| folder.into_path().ok())
+            .map(|path| path.to_string_lossy().into_owned())
+    })
+    .await
+    .ok()
+    .flatten()
+    .unwrap_or_default();
+    *PICKED_ROOT.lock().unwrap_or_else(|e| e.into_inner()) = picked.clone();
+    picked
+}
+
+#[tauri::command]
+pub(crate) fn floaty_confirm_root(root: String, app: AppHandle) -> Result<RootGuard, String> {
     let mut settings = load_settings(&app);
-    let picked = root.trim().to_string();
-    let changed = !picked.is_empty() && !picked.eq_ignore_ascii_case(settings.files_root.trim());
+    let asked = root.trim().to_string();
+    let picked = PICKED_ROOT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    // Only the folder picked in the dialog, or the one already stored, can be adopted: the
+    // page cannot name a folder for the desktop to take.
+    if !asked.is_empty() && !same_path(&asked, &picked) && !same_path(&asked, &settings.files_root)
+    {
+        return Err("choose the desktop's folder in the dialog first".into());
+    }
+    let changed = !asked.is_empty() && !same_path(&asked, &settings.files_root);
     if changed {
-        settings.files_root = picked;
+        settings.files_root = asked;
     }
     settings.root_confirmed = true;
     write_settings(&app, &settings);
@@ -247,7 +282,7 @@ pub(crate) fn floaty_confirm_root(root: String, app: AppHandle) -> RootGuard {
             }
         ),
     );
-    root_preview(&settings.files_root, true)
+    Ok(root_preview(&settings.files_root, true))
 }
 
 /// Bump when the icon resolver changes what it produces, so already-stored

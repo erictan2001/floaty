@@ -80,6 +80,7 @@ const WIRE_FIELDS = [
   "layout_priority",
   "source",
   "entry",
+  "sources",
 ];
 const manifestSource = read(join(SOURCE, "pluginManifest.ts"));
 const forgotten = WIRE_FIELDS.filter((field) => !manifestSource.includes(field));

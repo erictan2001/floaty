@@ -88,4 +88,3 @@ do it; it is a promise not to forget it. When something is fixed, delete the lin
 - Theme knob: accent colour and panel opacity are hardcoded.
 - Settings export / import / reset.
 - Per-core CPU and disk/network rows in the system monitor.
-- A third example plugin.

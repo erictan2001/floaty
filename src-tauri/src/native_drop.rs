@@ -184,6 +184,12 @@ mod win {
             };
             let mut paths = Vec::new();
             if let Some(hdrop) = unsafe { paths_of(data, |p| paths.push(p)) } {
+                crate::remember_drop(
+                    &paths
+                        .iter()
+                        .map(std::path::PathBuf::from)
+                        .collect::<Vec<_>>(),
+                );
                 self.emit(
                     "tauri://drag-drop",
                     WithPaths {

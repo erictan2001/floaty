@@ -9,13 +9,22 @@ The plugin API version is a different number with a policy of its own — see
 
 ## Unreleased
 
+### Added
+
+- **Plugins can read from declared sources.** A plugin lists the addresses it reads in
+  `sources` in its `plugin.json`, each with a name and how often it may be fetched.
+  `api.source(name)` returns the text, and floaty does the fetch. The approval dialog lists
+  every address. Needs plugin API 3; `examples/plugins/zen` shows it.
+
 ### Changed
 
-- **Plugin API version 3 (planned, not yet in this build).** `api.settings()` no longer
-  carries `pet_speed`: the pet widget and its setting were removed in 0.2.0, and a plugin
-  that read that field now gets `undefined`. This is the break the plugin API policy
-  requires a bump for. The bump to `PLUGIN_API_VERSION = 3` ships in a later app release,
-  together with a one-release window in which a manifest declaring `2` still loads.
+- **Plugin API version 3.** This build is the bump. It also marks the `api.settings()`
+  change from 0.2.0: `pet_speed` is no longer carried, and a plugin that read it gets
+  `undefined`. Manifests that say 1 or 2 still load with the surface they were written
+  against, and the log flags each plugin written against an older number.
+- **Installing, approving and removing a plugin are confirmed in native dialogs** that floaty
+  raises; the settings window starts them and cannot answer them. Choosing the desktop folder
+  on first run is a native folder dialog too.
 
 ### Fixed
 
@@ -32,6 +41,15 @@ The plugin API version is a different number with a policy of its own — see
 - **Tidy lays the icons around every other floatie on the desktop.** Notes, clocks, panels
   and pinned widgets, on either layer, keep their places and are counted as obstacles
   instead of being ignored while icons were stacked underneath them.
+
+### Security
+
+- **The page can no longer change the desktop beyond what the person did.** A launcher is made
+  only from a program the app scan found. A file reaches the desktop only when it was dropped or
+  pasted. A folder takes only items the desktop holds, and a Live2D model must be in the Live2D
+  folder. A save cannot change what a floatie launches. Floaty's windows cannot navigate to
+  outside pages or open new windows. Listing a folder no longer widens what the webview may
+  read: the static asset scope is `$APPDATA` and `$RESOURCE`.
 
 ## 0.3.0 - 2026-10-27
 

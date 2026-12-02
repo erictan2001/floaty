@@ -37,8 +37,9 @@ a special case.
 3. Floaty reads the archive *first* and says what it is before writing anything:
    the id, name, version, author, how many files and bytes, which plugin api it
    was written against, and — when you already have that plugin — both versions
-   and whether this is an upgrade, a downgrade or the same version again. Only
-   then does it ask.
+   and whether this is an upgrade, a downgrade or the same version again, and every
+   address the plugin may fetch. Only then does it ask, in a native dialog that the
+   settings window cannot answer for you.
 4. Replacing moves the installed copy aside first and drops it once the new one is
    in place, so a failure halfway through leaves you with the plugin you had.
 
@@ -55,7 +56,7 @@ is usually the wrong file.
 **Removing** one is the `remove plugin` button on its card: the plugin's folder
 goes to the Recycle Bin (recoverable, like every other removal in floaty), and its
 floaties on the desktop go with it — a record whose kind is no longer in the
-manifest would be drawn by a build that has no idea what it is. The confirm says
+manifest would be drawn by a build that has no idea what it is. The native dialog says
 how many floaties that is before you answer.
 
 **By hand** — the same thing, one folder at a time:
@@ -80,9 +81,10 @@ been approved, and the approval is tied to a fingerprint of the files it was giv
 for: replace `index.js` and floaty asks again, because approving code is not
 approving whatever lands in its place next. Install from a `.zip` and the dialog is
 the approval — it shows the name, the author, the version, the size, the plugin api
-version and what it replaces. A folder dropped into the plugins directory by hand is
-listed in **Plugins** with an *approve plugin* button, and nothing happens until you
-press it. This replaced the old behaviour, where any folder with a manifest ran on
+version, what it replaces and every address it may fetch. A folder dropped into the
+plugins directory by hand is listed in **Plugins** with an *approve plugin* button, and
+nothing happens until you press it and answer the native dialog that shows what the
+plugin is and may reach. This replaced the old behaviour, where any folder with a manifest ran on
 the next launch.
 
 ## Writing a plugin
@@ -122,7 +124,7 @@ Two files. No build step, no dependencies, no floaty source.
 | `name` | yes | Shown in the settings list. |
 | `description` | no | Shown under the name. |
 | `version`, `author` | no | Shown in the settings list. |
-| `apiVersion` | yes | `1` or `2` on this build. The format is additive: 2 adds `notify`, `every`, `after` and `on` to the widget api (see `apiVersion 2` below); a manifest that says 1 gets the older surface and everything else works unchanged. A number *newer* than the build understands is refused, with the range it does speak. |
+| `apiVersion` | yes | `1`, `2` or `3` on this build. The format is additive: 2 adds `notify`, `every`, `after` and `on` to the widget api, and 3 adds `api.source` and `sources` (see the sections below). A manifest that says an older number gets the surface it was written against, and everything else works unchanged. A number *newer* than the build understands is refused, with the range it does speak. |
 | `entry` | no | Module file, default `index.js`. Must stay inside the plugin folder. |
 | `size` | yes | Size a fresh widget gets, in logical pixels (60–4000). |
 | `resizable` | no | `true` lets the user drag a size grip; `false` pins it to `size`. |
@@ -131,6 +133,7 @@ Two files. No build step, no dependencies, no floaty source.
 | `addLabel` | no | Button text in **+ New floatie** (`"+ countdown"`). Omit for no button. |
 | `layoutPriority` | no | Where the desktop layout puts it, lower first. Built-ins: live2d 1, note 2, clock 3, visualizer/sysmon 5, icon grid 10. |
 | `desktopItem` | no | Only for a widget that stands for a real file: `{ "pathKey": "target", "noun": "… floatie", "group": false }` gives it the shell verbs and a Recycle Bin delete. Such items are mirrored from the root folder, so they follow the disk (see [the desktop as a mirror](#desktop-items)) — and group them and the real files move into a new folder in the root, an app getting a shortcut written instead of having its program moved. Label them with `api.displayName(name)` so a caption reads `Arc`, not `Arc.lnk`. |
+| `sources` | no | The addresses the plugin may read, for `api.source(name)`: a list of `{ "name", "url", "every" }`. `name` is 1–32 of `a-z`, `0-9`, `-` and `_`. `url` is an `https` address on a domain name (no IP address, no `localhost`, no port but 443, no user name, no fragment), 2048 characters at most. `every` is how often it may be fetched, in whole seconds (60–86400). At most 8, and only with `"apiVersion": 3`. |
 
 ### `index.js`
 
@@ -239,17 +242,42 @@ while nobody is looking at it.
 A plugin that says `"apiVersion": 1` and calls one of these gets a sentence saying
 so (`api.every needs "apiVersion": 2 in plugin.json`), rather than a type error.
 
+#### `apiVersion` 3
+
+A manifest that says `"apiVersion": 3` gets one more member, and may declare `sources`.
+Nothing it had before changed shape.
+
+| Member | What it does |
+| --- | --- |
+| `api.source(name)` | The text of the source the manifest declares as `name`. Floaty fetches it, at most once per that source's `every`, and answers every call inside that time with the same text, or the same error. |
+
+A source is the one way a plugin reaches the internet, so it is held to the same terms
+everywhere:
+
+- The address is fixed in `plugin.json` and shown in the approval dialog. The plugin names a
+  source; the page never supplies an address, and nothing in the plugin's code can change one.
+- Only `https`, on port 443, to a domain name. If any address the name resolves to is this
+  machine, your network, a link-local address or a cloud metadata address, the request is refused.
+- No redirects. Ten seconds for the whole request, and 512 KiB for the answer, which must come
+  back with a success status. The request identifies itself as `Floaty/<version>`.
+- Each attempt is logged in `floaty.log` as `[net] <plugin> <source> GET <host><path>`. The query
+  string is not logged.
+- The answer is text. Put it in with `textContent`, never as markup: a source is someone else's words.
+
+What a plugin can send to the internet is therefore the fixed address and the moment it asked.
+The approval lists every address so you can judge that.
+
 #### The plugin API version
 
 `apiVersion` is a compatibility number, separate from floaty's own version: the app can
-be 0.3.0 while the plugin API is still 2. It is `PLUGIN_API_VERSION` in
+be 0.3.0 while the plugin API is 3. It is `PLUGIN_API_VERSION` in
 `src-tauri/src/plugins.rs`, mirrored by `WIDGET_API_VERSION` in `src/widgets/plugin.ts`
 and kept in step by `scripts/check-plugins.mjs`.
 
 It changes only when the surface a plugin sees changes. A break needs three things, not
 one: the bump, a line in [CHANGELOG.md](../CHANGELOG.md), and a deprecation window of one
 release, during which a manifest carrying the old number still loads and is warned about
-rather than refused.
+rather than refused. Version 3 is the bump for the `api.settings()` change in the changelog. Manifests that say 1 or 2 still load with the surface they were written against, and the log flags each plugin written against an older number, so an old one is easy to find.
 
 Style the widget yourself: size the container to `100%` and inject a `<style>`
 element from your module. To look like the built-in panels, build your card from
@@ -295,7 +323,7 @@ your widget.
 
 ### Reference plugins
 
-Both of these install as they stand — copy the folder into your plugins folder and
+The examples install as they stand — copy the folder into your plugins folder and
 press rescan — and [`examples/plugins/README.md`](../examples/plugins/README.md)
 covers that, along with what each one is worth reading for. What follows is the
 design behind them.
@@ -304,6 +332,8 @@ design behind them.
 commented plugin: it saves state in the record, redraws every second, and wires up
 dragging, the right-click menu and the resize grip — with no dependencies. Copy it into your
 plugins folder as a starting point.
+
+[`examples/plugins/zen`](../examples/plugins/zen) is the one that reads from the internet: it shows a line from GitHub's Zen, fetched by floaty from the address its `plugin.json` declares. Read it for `sources` and `api.source`.
 
 [`examples/plugins/trail`](../examples/plugins/trail) is the other half of the
 picture, for a plugin that acts on the desktop instead of sitting on it: it resizes

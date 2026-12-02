@@ -10,32 +10,14 @@
     "beforeBuildCommand": "npm run build"
   },
   "app": {
-    "windows": [
-      {
-        "label": "manager",
-        "url": "index.html#/manager",
-        "title": "Floaty",
-        "width": 1,
-        "height": 1,
-        "visible": false,
-        "decorations": false,
-        "transparent": true,
-        "skipTaskbar": true,
-        "resizable": false
-      }
-    ],
+    "windows": [],
     "security": {
       "csp": "default-src 'self' ipc: http://ipc.localhost asset: http://asset.localhost https://asset.localhost; script-src 'self' 'unsafe-eval' ipc: http://ipc.localhost asset: http://asset.localhost https://asset.localhost; style-src 'self'; connect-src 'self' ipc: http://ipc.localhost asset: http://asset.localhost https://asset.localhost; img-src 'self' asset: http://asset.localhost https://asset.localhost data: blob:; media-src 'self' asset: http://asset.localhost https://asset.localhost data: blob:",
       "assetProtocol": {
         "enable": true,
         "scope": [
           "$APPDATA/**",
-          "$RESOURCE/**",
-          "$DESKTOP/**",
-          "$DOCUMENT/**",
-          "$DOWNLOAD/**",
-          "$PICTURES/**",
-          "$HOME/**"
+          "$RESOURCE/**"
         ]
       }
     }

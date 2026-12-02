@@ -121,6 +121,8 @@ pub struct ArchiveReport {
     /// `new`, `same`, `upgrade`, `downgrade` or `unknown` — see
     /// `plugins::version_relation`. Shown next to both versions, never alone.
     pub relation: String,
+    /// The addresses the plugin may fetch, as the approval shows them.
+    pub sources: Vec<String>,
 }
 
 /// What an uninstall did.
@@ -260,6 +262,11 @@ fn inspect_into(
         relation: crate::plugins::version_relation(installed_version.as_deref(), &plugin.version)
             .to_string(),
         installed_version,
+        sources: plugin
+            .sources
+            .iter()
+            .map(crate::plugins::describe_source)
+            .collect(),
         id: plugin.id,
         name: plugin.name,
         version: plugin.version,

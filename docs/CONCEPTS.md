@@ -113,6 +113,10 @@ its taskbar button and breaks minimise and drag.
 
 ![Two screens, one drag: a floatie handed from one overlay to the other](../screenshots/two-screens.png)
 
+## Outside requests
+
+Floaty makes two kinds of request to the internet. The update check runs when you press its button in the settings window. A plugin's declared `sources` are fetched when the plugin asks for one, at most once per the source's cadence, and only at the addresses its manifest names and you approved. There is no telemetry, no crash reporting and no account.
+
 ---
 
 [<- Back to the README](../README.md)

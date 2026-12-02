@@ -40,6 +40,27 @@ pub(crate) fn set_folder_items(rec: &mut WidgetRecord, items: &[FolderItem]) {
     }
 }
 
+/// The launch targets the desktop holds: the path of every floatie that launches one, and
+/// the target of every item in a folder. A launch, or a folder taking an item, is honoured
+/// only for one of these, so nothing can be launched or grouped that the desktop did not
+/// take in itself.
+pub(crate) fn held_targets<'a>(
+    records: impl Iterator<Item = &'a WidgetRecord>,
+) -> std::collections::HashSet<String> {
+    let mut held = std::collections::HashSet::new();
+    for rec in records {
+        if is_path_kind(&rec.kind) {
+            if let Some(target) = rec.data.get("target").and_then(|v| v.as_str()) {
+                held.insert(target.to_string());
+            }
+        }
+        for item in folder_items(rec) {
+            held.insert(item.target);
+        }
+    }
+    held
+}
+
 pub(crate) fn widget_as_folder_item(rec: &WidgetRecord) -> Option<FolderItem> {
     if is_path_kind(&rec.kind) {
         Some(FolderItem {
