@@ -28,10 +28,27 @@ const HEIGHT: f64 = 380.0;
 /// two hundred things is a query with no answer in it.
 pub const MAX_HITS: usize = 30;
 
+/// The action a command hit carries to execute.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PaletteAction {
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload: Option<String>,
+}
+
+impl PaletteAction {
+    pub fn new(kind: impl Into<String>, payload: Option<String>) -> Self {
+        Self {
+            kind: kind.into(),
+            payload,
+        }
+    }
+}
+
 /// One row: what the page draws, and what it sends back to be run.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PaletteHit {
-    /// `app`, `file`, `folder` or `floatie` — how running it behaves.
+    /// `app`, `file`, `folder`, `floatie`, or `command` — how running it behaves.
     pub kind: String,
     pub title: String,
     /// The path for something on disk, the kind's own words for a widget.
@@ -44,6 +61,9 @@ pub struct PaletteHit {
     /// The file or folder to open, for a hit that is one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
+    /// Optional action payload for command-mode hits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<PaletteAction>,
 }
 
 /// How well `text` answers `query`: lower is better, `None` is no answer at all.
@@ -136,6 +156,8 @@ pub fn ensure_window(app: &AppHandle) -> tauri::Result<tauri::WebviewWindow> {
     // into existence mid-sentence
     .visible(false)
     .center()
+    .on_navigation(crate::is_app_url)
+    .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
     .build()?;
     Ok(window)
 }
@@ -319,5 +341,32 @@ mod tests {
         );
         assert_eq!(rank("zzz", &keys, 10), Vec::<usize>::new());
         assert_eq!(rank("a", &keys, 1).len(), 1, "the cap is the cap");
+    }
+
+    #[test]
+    fn palette_action_serialization_round_trip() {
+        let hit = PaletteHit {
+            kind: "command".to_string(),
+            title: "> note test".to_string(),
+            subtitle: "create a new sticky note".to_string(),
+            icon: String::new(),
+            id: None,
+            path: None,
+            command: Some(PaletteAction::new("note", Some("test".to_string()))),
+        };
+        let json = serde_json::to_string(&hit).unwrap();
+        assert!(json.contains(r#""command":{"kind":"note","payload":"test"}"#));
+
+        let back: PaletteHit = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.kind, "command");
+        assert_eq!(
+            back.command,
+            Some(PaletteAction::new("note", Some("test".to_string())))
+        );
+
+        // Deserializing older or file hit without command
+        let legacy_json = r#"{"kind":"file","title":"a","subtitle":"b","icon":""}"#;
+        let legacy_hit: PaletteHit = serde_json::from_str(legacy_json).unwrap();
+        assert!(legacy_hit.command.is_none());
     }
 }

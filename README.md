@@ -53,6 +53,12 @@ pointer is on, and **Settings → Diagnostics** shows the log tail, the monitor
 inventory and where every window actually is — when something looks wrong, that pane
 is the bug report.
 
+**Scenes, and one focus timer.** Save the layout you are working in as a scene and bring
+it back from **Settings → Scenes** or by typing `> scene <name>` in the launcher, which
+also runs `> tidy`, `> undo`, `> note <text>` and the rest. A clock's pomodoro is one
+session shared by every clock: start it on one, pause or reset it on another, or type
+`> focus 40`.
+
 ![The launcher palette open over the desktop](screenshots/palette.png)
 
 ## Try it

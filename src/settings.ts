@@ -20,7 +20,13 @@ import { startHeartbeat, watchSettings } from "./widgets/lib";
 import { log, mountErrorBar, showError } from "./settings/api";
 import { el } from "./settings/dom";
 import { PANES } from "./settings/panes";
-import { changes, loadSettings, reloadPlugins, reloadWidgets } from "./settings/store";
+import {
+  changes,
+  loadSettings,
+  reloadPlugins,
+  reloadScenes,
+  reloadWidgets,
+} from "./settings/store";
 import "./style.css";
 
 const root = document.getElementById("settings");
@@ -164,6 +170,7 @@ async function boot(): Promise<void> {
   await loadSettings();
   await reloadPlugins();
   await reloadWidgets();
+  await reloadScenes();
 }
 
 try {
@@ -191,6 +198,9 @@ try {
   listen("floaty-plugins-changed", () => {
     void reloadPlugins();
     void reloadWidgets();
+  }).catch(() => undefined);
+  listen("floaty-scenes-changed", () => {
+    void reloadScenes();
   }).catch(() => undefined);
   // The pointed folder is watched, so the floatie list moves on its own: a file
   // added, renamed or deleted on disk shows up here without pressing sync.

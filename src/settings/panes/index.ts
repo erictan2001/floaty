@@ -4,6 +4,7 @@ import { addPane } from "./add";
 import { motionPane } from "./motion";
 import { pluginsPane } from "./plugins";
 import { generalPane } from "./general";
+import { scenesPane } from "./scenes";
 import { diagnosticsPane } from "./diagnostics";
 
 /**
@@ -14,6 +15,7 @@ import { diagnosticsPane } from "./diagnostics";
  */
 export const PANES: Pane[] = [
   generalPane,
+  scenesPane,
   desktopPane,
   addPane,
   motionPane,

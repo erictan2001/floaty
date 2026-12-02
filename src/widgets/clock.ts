@@ -1,3 +1,5 @@
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import {
   addPinMenu,
   appWin,
@@ -14,6 +16,28 @@ import type { FloatyPlugin } from "./plugin";
 const DEFAULT_FOCUS_S = 25 * 60;
 const DEFAULT_BREAK_S = 5 * 60;
 
+/**
+ * The authoritative focus session, as Rust exposes it. Every clock on every
+ * overlay renders this same state; no clock owns a timer of its own.
+ */
+interface FocusView {
+  phase: "idle" | "focus" | "break";
+  running: boolean;
+  remaining_secs: number;
+  focus_secs: number;
+  break_secs: number;
+  rounds: number;
+}
+
+const IDLE_VIEW: FocusView = {
+  phase: "idle",
+  running: false,
+  remaining_secs: 0,
+  focus_secs: 0,
+  break_secs: 0,
+  rounds: 0,
+};
+
 function fmt(total: number): string {
   const m = Math.floor(total / 60)
     .toString()
@@ -22,7 +46,7 @@ function fmt(total: number): string {
   return `${m}:${s}`;
 }
 
-export function mountClock(root: HTMLElement, id: string): void {
+export function mountClock(root: HTMLElement, id: string): () => void {
   watchPluginEnabled("clock");
   const wrap = document.createElement("div");
   wrap.className = "bubble clock";
@@ -77,58 +101,97 @@ export function mountClock(root: HTMLElement, id: string): void {
     });
   };
   tickClock();
-  window.setInterval(tickClock, 5000);
+  const clockTimer = window.setInterval(tickClock, 5000);
 
-  let phase: "focus" | "break" = "focus";
+  // This clock's saved durations are preferences: they are the defaults its own
+  // Start button uses when no session is running. They never drive the timer.
   let focusS = DEFAULT_FOCUS_S;
   let breakS = DEFAULT_BREAK_S;
-  let left = focusS;
   let recRef: WidgetRecord | undefined;
-  let running = false;
-  let done = 0;
-  let timer: number | undefined;
+  let view: FocusView = IDLE_VIEW;
+  let fetchedAt = Date.now();
 
-  const render = () => {
-    mode.textContent = phase === "focus" ? "focus" : "break";
-    wrap.dataset.phase = phase;
-    pomoTime.textContent = fmt(left);
-    const total = phase === "focus" ? focusS : breakS;
-    const pct = 100 - Math.round((left / total) * 100);
-    ring.style.setProperty("--pct", `${pct}%`);
-    startBtn.textContent = running ? "pause" : "start";
-    cycles.textContent =
-      done === 0 ? "no rounds yet" : `${done} round${done === 1 ? "" : "s"} done`;
+  const activePhase = (): "focus" | "break" => (view.phase === "break" ? "break" : "focus");
+
+  // A display-only countdown derived from the last authoritative view. The
+  // backend owns the deadline; reaching zero asks it what phase comes next.
+  const leftSecs = () => {
+    if (view.phase === "idle") return focusS;
+    if (!view.running) return Math.max(0, view.remaining_secs);
+    const elapsed = Math.floor((Date.now() - fetchedAt) / 1000);
+    return Math.max(0, view.remaining_secs - elapsed);
   };
 
-  const step = () => {
-    left -= 1;
-    if (left <= 0) {
-      if (phase === "focus") {
-        done += 1;
-        phase = "break";
-        left = breakS;
-      } else {
-        phase = "focus";
-        left = focusS;
-      }
-    }
+  const render = () => {
+    const phase = activePhase();
+    const left = leftSecs();
+    mode.textContent = phase;
+    wrap.dataset.phase = phase;
+    pomoTime.textContent = fmt(left);
+    const total =
+      view.phase === "idle"
+        ? phase === "focus"
+          ? focusS
+          : breakS
+        : (phase === "focus" ? view.focus_secs : view.break_secs) ||
+          (phase === "focus" ? focusS : breakS);
+    const pct = total > 0 ? 100 - Math.round((left / total) * 100) : 0;
+    ring.style.setProperty("--pct", `${Math.min(100, Math.max(0, pct))}%`);
+    startBtn.textContent = view.running ? "pause" : view.phase === "idle" ? "start" : "resume";
+    cycles.textContent =
+      view.rounds === 0
+        ? "no rounds yet"
+        : `${view.rounds} round${view.rounds === 1 ? "" : "s"} done`;
+  };
+
+  const applyView = (next: FocusView) => {
+    view = next;
+    fetchedAt = Date.now();
     render();
+  };
+
+  const refresh = async () => {
+    try {
+      applyView(await invoke<FocusView>("floaty_focus_state"));
+    } catch {
+      /* keep the last authoritative state on screen */
+    }
+  };
+
+  const toggle = async () => {
+    try {
+      applyView(
+        await invoke<FocusView>("floaty_focus_toggle", {
+          focusSecs: Math.min(10800, Math.max(60, Math.round(focusS))),
+          breakSecs: Math.min(3600, Math.max(0, Math.round(breakS))),
+        }),
+      );
+    } catch (err) {
+      void invoke("floaty_log", { msg: `[clock] focus toggle failed: ${String(err)}` }).catch(
+        () => undefined,
+      );
+      await refresh();
+    }
+  };
+
+  const stopSession = async () => {
+    try {
+      applyView(await invoke<FocusView>("floaty_focus_stop"));
+    } catch (err) {
+      void invoke("floaty_log", { msg: `[clock] focus stop failed: ${String(err)}` }).catch(
+        () => undefined,
+      );
+      await refresh();
+    }
   };
 
   startBtn.addEventListener("click", (e) => {
     e.stopPropagation();
-    running = !running;
-    window.clearInterval(timer);
-    if (running) timer = window.setInterval(step, 1000);
-    render();
+    void toggle();
   });
   resetBtn.addEventListener("click", (e) => {
     e.stopPropagation();
-    running = false;
-    window.clearInterval(timer);
-    phase = "focus";
-    left = focusS;
-    render();
+    void stopSession();
   });
   render();
 
@@ -146,7 +209,7 @@ export function mountClock(root: HTMLElement, id: string): void {
   breakInput.className = "pomo-num";
   breakInput.type = "number";
   breakInput.min = "1";
-  breakInput.max = "180";
+  breakInput.max = "60";
   breakInput.title = "Break minutes";
   const saveEdit = document.createElement("button");
   saveEdit.className = "pill small";
@@ -154,7 +217,7 @@ export function mountClock(root: HTMLElement, id: string): void {
   editRow.append(focusInput, breakInput, saveEdit);
   pomo.insertBefore(editRow, cycles);
   const openEdit = () => {
-    if (running) return;
+    if (view.running) return;
     focusInput.value = String(Math.round(focusS / 60));
     breakInput.value = String(Math.round(breakS / 60));
     row.style.display = "none";
@@ -165,13 +228,10 @@ export function mountClock(root: HTMLElement, id: string): void {
   const closeEdit = (save: boolean) => {
     if (save) {
       const fm = Math.min(180, Math.max(1, Math.round(Number(focusInput.value) || 0)));
-      const bm = Math.min(180, Math.max(1, Math.round(Number(breakInput.value) || 0)));
+      const bm = Math.min(60, Math.max(1, Math.round(Number(breakInput.value) || 0)));
       if (fm > 0) focusS = fm * 60;
       if (bm > 0) breakS = bm * 60;
-      running = false;
-      window.clearInterval(timer);
-      phase = "focus";
-      left = focusS;
+      // Preferences only: an active session keeps its own lengths.
       if (recRef) {
         recRef.data["focus_s"] = focusS;
         recRef.data["break_s"] = breakS;
@@ -209,21 +269,18 @@ export function mountClock(root: HTMLElement, id: string): void {
     floatie(rec).attachDrag(wrap);
     addPinMenu(wrap, () => rec);
     recRef = rec;
-    // restore saved timer lengths (seconds, clamped to 1m..3h)
+    // saved lengths: this clock's own defaults for a new session
     const fs =
       typeof rec.data["focus_s"] === "number"
         ? Math.min(10800, Math.max(60, Math.round(rec.data["focus_s"] as number)))
         : 0;
     const bs =
       typeof rec.data["break_s"] === "number"
-        ? Math.min(10800, Math.max(60, Math.round(rec.data["break_s"] as number)))
+        ? Math.min(3600, Math.max(60, Math.round(rec.data["break_s"] as number)))
         : 0;
-    if (fs > 0) {
-      focusS = fs;
-      left = fs;
-      phase = "focus";
-    }
+    if (fs > 0) focusS = fs;
     if (bs > 0) breakS = bs;
+    await refresh();
     render();
     // restore saved size
     const w = typeof rec.data["w"] === "number" ? (rec.data["w"] as number) : 0;
@@ -240,6 +297,32 @@ export function mountClock(root: HTMLElement, id: string): void {
     floatie(rec).resizeHandle(wrap);
     floatie(rec).watch();
   })();
+
+  // One listener per clock, and every timer it started, disposed on unmount.
+  let disposed = false;
+  let stopFocusListen: (() => void) | undefined;
+  void listen<FocusView>("floaty-focus-changed", (event) => {
+    applyView(event.payload);
+  })
+    .then((unlisten) => {
+      if (disposed) unlisten();
+      else stopFocusListen = unlisten;
+    })
+    .catch(() => undefined);
+  const pomoTimer = window.setInterval(() => {
+    if (view.phase === "idle") return;
+    render();
+    if (view.running && leftSecs() <= 0) void refresh();
+  }, 1000);
+  void refresh();
+
+  return () => {
+    disposed = true;
+    window.clearInterval(clockTimer);
+    window.clearInterval(pomoTimer);
+    window.removeEventListener("resize", fitClock);
+    stopFocusListen?.();
+  };
 }
 
 export const clockPlugin: FloatyPlugin = {

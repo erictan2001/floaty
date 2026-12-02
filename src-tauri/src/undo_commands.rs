@@ -327,6 +327,10 @@ pub(crate) async fn floaty_undo(app: AppHandle) -> Result<undo::UndoReport, Stri
 
         let (restored, removed, touched) = apply_step_records(&app, &step);
         emit_step_changes(&app, &touched);
+        // Undoing a scene apply can move a floatie back across overlay layers;
+        // the same batch reconciliation the apply did is needed here.
+        sync_top_overlay(&app);
+        raise_top_layer(&app);
         // Only after the work succeeded: a redo that could not finish leaves the future
         // unreachable rather than half-applied.
         undo::push_redo(forward);
@@ -419,6 +423,9 @@ pub(crate) async fn floaty_redo(app: AppHandle) -> Result<undo::UndoReport, Stri
 
         let (restored, removed, touched) = apply_step_records(&app, &step);
         emit_step_changes(&app, &touched);
+        // Redo of a scene apply is a scene apply again: reconcile the top layer.
+        sync_top_overlay(&app);
+        raise_top_layer(&app);
         undo::push_from_redo(back);
 
         let remaining = undo::redo_depth();

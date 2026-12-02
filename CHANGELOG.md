@@ -11,6 +11,19 @@ The plugin API version is a different number with a policy of its own — see
 
 ### Added
 
+- **Scenes.** Save the current layout of the desktop under a name, then apply, update,
+  rename or delete it in **Settings → Scenes** or with `> scene <name>`. A scene captures
+  places, sizes, overlay layers and pinning only: it never touches notes, files, folders or
+  plugin data, skips floaties deleted since it was saved, and applying one is a single undo
+  step. Scenes are kept in `floaty-scenes.json`.
+- **Command mode in the launcher.** Type `>` for commands — `tidy`, `undo`, `redo`,
+  `note <text>`, `scene save <name>`, `scene <name>`, and `focus`. Rows carry a typed action
+  built by the backend, so a malformed command cannot call arbitrary IPC.
+- **One focus timer shared by every clock.** Start it from a clock or with `> focus`, or
+  `> focus <1..180>` for a different length; pause, resume and stop from either. Every
+  clock shows the same phase, time and round count. A scene named `Focus` is applied once
+  when focus starts, and calm motion (`static`, ratio 0) is applied while focusing and
+  handed back at the first break or at stop if you have not changed it yourself.
 - **Plugins can read from declared sources.** A plugin lists the addresses it reads in
   `sources` in its `plugin.json`, each with a name and how often it may be fetched.
   `api.source(name)` returns the text, and floaty does the fetch. The approval dialog lists
@@ -28,6 +41,15 @@ The plugin API version is a different number with a policy of its own — see
 
 ### Fixed
 
+- **Undo and redo reconcile the top overlay layer.** Undoing a scene apply that moved a
+  floatie between the desktop layer and the always-on-top layer now rebuilds the right
+  window; before, the wrong overlay window persisted.
+- **Applying a scene no longer deletes a size it never captured.** A scene saved before a
+  floatie was resized holds no size for it; applying that scene used to remove the live
+  `w`/`h`, and now leaves them alone.
+- **Scenes status line tells the truth when nothing can be applied.** A scene whose
+  floaties are all gone says so instead of "no changes were needed", and a failed apply
+  replaces the last success message rather than leaving it on screen.
 - **Files dragged from Explorer onto an icon or widget are accepted again.** On Windows
   the page is drawn in windows owned by the WebView2 browser process, and wry's drop
   target sits on a window OLE never reaches from there, so every file drag showed the

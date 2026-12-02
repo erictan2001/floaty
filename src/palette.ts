@@ -15,15 +15,22 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { el } from "./settings/dom";
 
+/** The action a command hit carries to execute. */
+export interface PaletteAction {
+  kind: "tidy" | "undo" | "redo" | "note" | "scene_save" | "scene_apply";
+  payload?: string;
+}
+
 /** One row the backend wants drawn, and the value it wants back to run it. */
 export interface PaletteHit {
-  kind: "app" | "file" | "folder" | "floatie";
+  kind: "app" | "file" | "folder" | "floatie" | "command";
   title: string;
   subtitle: string;
   /** "" when there is no icon at all, otherwise an http(s) url an <img> can load */
   icon: string;
   id?: string;
   path?: string;
+  command?: PaletteAction;
 }
 
 /** What a run reports back: a non-empty note is the reason it did not happen. */
@@ -252,7 +259,7 @@ export function mountPalette(root: HTMLElement): void {
   input.type = "text";
   input.spellcheck = false;
   input.autocomplete = "off";
-  input.placeholder = "launch an app, open a file, jump to a floatie";
+  input.placeholder = "launch an app, open a file, or type > for commands";
   searchRow.append(input);
 
   list = el("div", "palette-list");

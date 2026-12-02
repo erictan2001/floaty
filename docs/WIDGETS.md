@@ -13,7 +13,7 @@ Built in (`src-tauri/src/plugins.rs` is the manifest):
 | `file`       | a loose file in the root; double-click opens it with its default app |
 | `folder`     | a group of launchers; click to expand into a launch grid             |
 | `note`       | sticky note, drag by the top bar, text autosaves                     |
-| `clock`      | clock plus pomodoro timer                                            |
+| `clock`      | clock plus the shared focus timer (pomodoro)                         |
 | `live2d`     | animated Live2D companion (pixi + Cubism 2/3/4)                      |
 | `visualizer` | spectrum bars for system audio (loopback, not the mic)               |
 | `sysmon`     | CPU, 3D GPU and RAM load with a scrolling graph                      |
@@ -23,6 +23,14 @@ complete plugins written the third-party way — one that keeps to itself, one t
 rearranges the desktop — and both are meant to be read. Their
 [README](../examples/plugins/README.md) says how to install them and what each one
 is worth reading for.
+
+**One clock, one timer.** The pomodoro in every clock is the same session: start it on
+one and every clock shows the same phase, time and round count; pause or reset it from
+any of them, or from `> focus` in the launcher. A clock's saved focus/break lengths are
+only the defaults its own Start button uses for a new session — editing them never
+rewrites the running one. If a scene named `Focus` exists it is applied once when a
+session starts; while the session runs, desktop motion is `static` with no animated
+icons, and a motion change you make yourself during focus is kept when it ends.
 
 ## Plugins
 
@@ -64,6 +72,7 @@ stays where you were. A fresh window opens on General.
 | Section     | Hash            | Holds                                                                                                                 |
 | ----------- | --------------- | --------------------------------------------------------------------------------------------------------------------- |
 | General     | `#/general`     | stay on desktop, start with Windows, ask before removing, the launcher key, tidy the desktop, undo, check for updates |
+| Scenes      | `#/scenes`      | saved desktop layouts: save, apply, update, rename, delete                                                            |
 | Desktop     | `#/desktop`     | what is on your desktop, removal, quick add                                                                           |
 | Add         | `#/add`         | scan and float applications, and the root folder and its contents                                                     |
 | Motion      | `#/motion`      | [the Motion table](CONCEPTS.md#motion-and-clicks), plus click behaviour                                               |
@@ -92,6 +101,7 @@ more are swept.
 | `%APPDATA%\com.floaty.app\floaty-store.json`    | widget records: `id`, `kind`, logical `x`/`y`, and the per-widget `data` (name, target, `pinned`, and an `icon` url) |
 | `%APPDATA%\com.floaty.app\icons\`               | one PNG per _distinct_ icon, named after its contents, so the same app icon in ten folders is one file               |
 | `%APPDATA%\com.floaty.app\floaty-settings.json` | global settings (the keys in the Motion table and the panes)                                                         |
+| `%APPDATA%\com.floaty.app\floaty-scenes.json`   | saved scenes: presentation of the floaties that existed at save time, plus the next scene id                         |
 | `%APPDATA%\com.floaty.app\plugins\`             | installed third-party plugins                                                                                        |
 | `%APPDATA%\com.floaty.app\floaty.log`           | backend log, including forwarded frontend errors                                                                     |
 

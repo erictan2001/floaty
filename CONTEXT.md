@@ -69,3 +69,17 @@ desktop" is the same policy asked for a deliberate rearrangement. (Code:
 **presence** - whether Floaty should be showing and animating right now: hidden when a
 fullscreen app is in front, quiet when the machine has been idle. Decided per screen,
 applied to the machine as a whole.
+
+**scene** - a named snapshot of how the floaties that existed at save time are arranged:
+place, size when one was saved, overlay layer, and the pinned/arranged flags. Applying it
+moves what is still there; it never brings back a deleted floatie or overwrites a note,
+file, folder or plugin's content. (Code: `scenes::plan_scene_apply`, `floaty_scene_apply`.)
+
+**focus session** - the one pomodoro state every clock shows and the launcher can start:
+phase, running or paused, remaining time, focus and break lengths, and completed rounds.
+Not a floatie *session* (above): there is one per app, it lives in memory, and restarting
+Floaty ends it. (Code: `focus`.)
+
+**palette command** - a launcher row for a query that begins with `>`. The backend builds
+a typed action, and only the backend can run it; the page cannot name an IPC command.
+(Code: `palette_actions`.)

@@ -81,6 +81,9 @@ pub(crate) use commands::*;
 mod launcher_palette;
 pub(crate) use launcher_palette::*;
 
+mod palette_actions;
+pub(crate) use palette_actions::*;
+
 mod undo_commands;
 pub(crate) use undo_commands::*;
 
@@ -95,6 +98,12 @@ pub(crate) use arrangement::*;
 
 mod drag_commands;
 pub(crate) use drag_commands::*;
+
+mod scenes;
+pub(crate) use scenes::*;
+
+mod focus;
+pub(crate) use focus::{floaty_focus_state, floaty_focus_stop, floaty_focus_toggle};
 
 pub(crate) use audio::{
     floaty_audio_set_fps, floaty_audio_start, floaty_audio_status, floaty_audio_stop,
@@ -203,6 +212,8 @@ pub fn run() {
             }
         })
         .manage(store::new_state())
+        .manage(scenes::new_state())
+        .manage(focus::new_state())
         .setup(|app| {
             let _ = SHARED_APP.set(app.handle().clone());
             // Icons are files (`<app data>/icons/<hash>.png`) that records point
@@ -242,6 +253,7 @@ pub fn run() {
 
             // restore persisted widgets into state
             let mut saved = load_all(&handle);
+            load_scenes(&handle);
             // A store written before icons were files carries every icon inlined
             // as base64 — 97% of its bytes. Move them out (idempotent, so this is
             // free on a store that has already been through it) and remember
@@ -563,6 +575,15 @@ pub fn run() {
             floaty_sysmon_set_interval,
             floaty_sysmon_history,
             floaty_sysmon_status,
+            floaty_scene_list,
+            floaty_scene_save,
+            floaty_scene_update,
+            floaty_scene_rename,
+            floaty_scene_delete,
+            floaty_scene_apply,
+            floaty_focus_state,
+            floaty_focus_toggle,
+            floaty_focus_stop
         ])
         .build(tauri::generate_context!())
         .expect("error while building floaty")

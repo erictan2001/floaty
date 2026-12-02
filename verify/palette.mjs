@@ -60,14 +60,82 @@ const HITS = [
  */
 export const STUB = `(() => {
   const HITS = ${JSON.stringify(HITS)};
+  const COMMAND_HITS = [
+    { kind: "command", title: "> tidy", subtitle: "tidy desktop floaties onto grid", icon: "", command: { kind: "tidy" } },
+    { kind: "command", title: "> undo", subtitle: "undo the last desktop change", icon: "", command: { kind: "undo" } },
+    { kind: "command", title: "> redo", subtitle: "redo the last undone desktop change", icon: "", command: { kind: "redo" } },
+    { kind: "command", title: "> note <text>", subtitle: "create a new sticky note with text", icon: "" },
+    { kind: "command", title: "> scene save <name>", subtitle: "save current desktop layout as a named scene", icon: "" },
+    { kind: "command", title: "> scene <name>", subtitle: "apply a saved desktop scene", icon: "" },
+    { kind: "command", title: "> focus", subtitle: "start a 25-minute focus session", icon: "", command: { kind: "focus_start" } },
+    { kind: "command", title: "> focus <minutes>", subtitle: "start a focus session of 1 to 180 minutes", icon: "" },
+    { kind: "command", title: "> focus pause", subtitle: "pause or resume the focus session", icon: "" },
+    { kind: "command", title: "> focus stop", subtitle: "end the focus session", icon: "" },
+  ];
   const answer = async (cmd, args) => {
     switch (cmd) {
       case "floaty_palette_search": {
-        const q = String(args?.query ?? "").trim().toLowerCase();
+        const raw = String(args?.query ?? "").trim();
+        if (raw.startsWith(">")) {
+          const rest = raw.slice(1).trim();
+          if (!rest) return COMMAND_HITS;
+          const lower = rest.toLowerCase();
+          if (lower === "tidy") {
+            return [{ kind: "command", title: "> tidy", subtitle: "tidy desktop floaties onto grid", icon: "", command: { kind: "tidy" } }];
+          }
+          if (lower === "undo") {
+            return [{ kind: "command", title: "> undo", subtitle: "undo the last desktop change", icon: "", command: { kind: "undo" } }];
+          }
+          if (lower === "redo") {
+            return [{ kind: "command", title: "> redo", subtitle: "redo the last undone desktop change", icon: "", command: { kind: "redo" } }];
+          }
+          if (lower.startsWith("note")) {
+            const noteText = rest.slice(4).trim();
+            if (!noteText) {
+              return [{ kind: "command", title: "> note <text>", subtitle: "note text cannot be blank; usage: > note <text>", icon: "" }];
+            }
+            return [{ kind: "command", title: "> note " + noteText, subtitle: "create a new sticky note with this text", icon: "", command: { kind: "note", payload: noteText } }];
+          }
+          if (lower.startsWith("scene")) {
+            const sceneArg = rest.slice(5).trim();
+            if (sceneArg.toLowerCase() === "work") {
+              return [{ kind: "command", title: "> scene Work", subtitle: "apply scene 'Work' (4 floaties)", icon: "", command: { kind: "scene_apply", payload: "scene-1" } }];
+            }
+            return [{ kind: "command", title: "> scene " + sceneArg, subtitle: "scene '" + sceneArg + "' not found", icon: "" }];
+          }
+          if (lower === "focus" || lower === "focus 25") {
+            return [{ kind: "command", title: "\\u003e focus", subtitle: "start a 25-minute focus session", icon: "", command: { kind: "focus_start" } }];
+          }
+          if (/^focus\\s+\\d+$/.test(lower)) {
+            const mins = rest.split(/\\s+/)[1];
+            const n = Number(mins);
+            if (n >= 1 && n <= 180) {
+              return [{ kind: "command", title: "\\u003e focus " + mins, subtitle: "start a " + mins + "-minute focus session", icon: "", command: { kind: "focus_start", payload: mins } }];
+            }
+            return [{ kind: "command", title: "\\u003e " + rest, subtitle: "focus length must be a whole number of minutes from 1 to 180", icon: "" }];
+          }
+          if (lower === "focus pause") {
+            return [{ kind: "command", title: "\\u003e focus pause", subtitle: "pause or resume the focus session", icon: "", command: { kind: "focus_pause" } }];
+          }
+          if (lower === "focus stop") {
+            return [{ kind: "command", title: "\\u003e focus stop", subtitle: "end the focus session", icon: "", command: { kind: "focus_stop" } }];
+          }
+          return [{ kind: "command", title: "> " + rest, subtitle: "unknown command '" + rest + "'; type > to see available commands", icon: "" }];
+        }
+        const q = raw.toLowerCase();
         if (!q) return HITS;
         return HITS.filter((h) => (h.title + " " + h.subtitle).toLowerCase().includes(q));
       }
-      case "floaty_palette_run": return { note: "" };
+      case "floaty_palette_run": {
+        const hit = args?.hit;
+        if (hit?.kind === "command") {
+          if (!hit.command) {
+            throw new Error("this command row is not runnable");
+          }
+          return { note: "ran " + hit.command.kind };
+        }
+        return { note: "" };
+      }
       case "floaty_palette_hide": return null;
       case "plugin:event|listen": {
         // The harness fires these itself — this is how the palette gets summoned — so
@@ -396,6 +464,198 @@ try {
     JSON.stringify(run?.args?.hit ?? null),
   );
   check("the input is cleared after a run", ran.input === "", `value=${JSON.stringify(ran.input)}`);
+
+  // Command mode: > tidy
+  await press("ctrl+a");
+  await session.send("Input.insertText", { text: "> tidy" });
+  const tidyDrawn = await after("the > tidy command row to draw", (v) =>
+    v.titles.includes("> tidy"),
+  );
+  check(
+    "typing > tidy displays the tidy command row",
+    tidyDrawn.titles[0] === "> tidy",
+    tidyDrawn.titles.join(" | "),
+  );
+  await press("enter");
+  const tidyRan = await after(
+    "Enter on > tidy to invoke floaty_palette_run",
+    (v) => of(v, "floaty_palette_run").length > of(ran, "floaty_palette_run").length,
+  );
+  const tidyRunCall = of(tidyRan, "floaty_palette_run").at(-1);
+  check(
+    "Enter on > tidy runs typed action payload",
+    tidyRunCall?.args?.hit?.kind === "command" &&
+      tidyRunCall?.args?.hit?.command?.kind === "tidy" &&
+      tidyRunCall?.args?.hit?.command?.payload === undefined,
+    JSON.stringify(tidyRunCall?.args?.hit ?? null),
+  );
+
+  // Command mode: > note test
+  await press("ctrl+a");
+  await session.send("Input.insertText", { text: "> note test" });
+  const noteDrawn = await after("the > note test command row to draw", (v) =>
+    v.titles.includes("> note test"),
+  );
+  check(
+    "typing > note test displays the note command row",
+    noteDrawn.titles[0] === "> note test",
+    noteDrawn.titles.join(" | "),
+  );
+  await press("enter");
+  const noteRan = await after(
+    "Enter on > note test to invoke floaty_palette_run",
+    (v) => of(v, "floaty_palette_run").length > of(tidyRan, "floaty_palette_run").length,
+  );
+  const noteRunCall = of(noteRan, "floaty_palette_run").at(-1);
+  check(
+    "Enter on > note test passes typed action payload with exact text",
+    noteRunCall?.args?.hit?.kind === "command" &&
+      noteRunCall?.args?.hit?.command?.kind === "note" &&
+      noteRunCall?.args?.hit?.command?.payload === "test",
+    JSON.stringify(noteRunCall?.args?.hit ?? null),
+  );
+
+  // Command mode: > scene Work
+  await press("ctrl+a");
+  await session.send("Input.insertText", { text: "> scene Work" });
+  const sceneDrawn = await after("the > scene Work command row to draw", (v) =>
+    v.titles.includes("> scene Work"),
+  );
+  check(
+    "typing > scene Work displays resolved scene row",
+    sceneDrawn.titles[0] === "> scene Work",
+    sceneDrawn.titles.join(" | "),
+  );
+  await press("enter");
+  const sceneRan = await after(
+    "Enter on > scene Work to invoke floaty_palette_run",
+    (v) => of(v, "floaty_palette_run").length > of(noteRan, "floaty_palette_run").length,
+  );
+  const sceneRunCall = of(sceneRan, "floaty_palette_run").at(-1);
+  check(
+    "Enter on > scene Work passes resolved scene id payload",
+    sceneRunCall?.args?.hit?.kind === "command" &&
+      sceneRunCall?.args?.hit?.command?.kind === "scene_apply" &&
+      sceneRunCall?.args?.hit?.command?.payload === "scene-1",
+    JSON.stringify(sceneRunCall?.args?.hit ?? null),
+  );
+
+  // Command mode: > focus (default 25 minutes)
+  await press("ctrl+a");
+  await session.send("Input.insertText", { text: "> focus" });
+  const focusDrawn = await after("the > focus command row to draw", (v) =>
+    v.titles.includes("> focus"),
+  );
+  check(
+    "typing > focus displays the focus command row",
+    focusDrawn.titles[0] === "> focus",
+    focusDrawn.titles.join(" | "),
+  );
+  await press("enter");
+  const focusRan = await after(
+    "Enter on > focus to invoke floaty_palette_run",
+    (v) => of(v, "floaty_palette_run").length > of(sceneRan, "floaty_palette_run").length,
+  );
+  const focusRunCall = of(focusRan, "floaty_palette_run").at(-1);
+  check(
+    "Enter on > focus runs the default focus_start action",
+    focusRunCall?.args?.hit?.kind === "command" &&
+      focusRunCall?.args?.hit?.command?.kind === "focus_start" &&
+      focusRunCall?.args?.hit?.command?.payload === undefined,
+    JSON.stringify(focusRunCall?.args?.hit ?? null),
+  );
+
+  // Command mode: > focus 10 (explicit minutes)
+  await press("ctrl+a");
+  await session.send("Input.insertText", { text: "> focus 10" });
+  const focus10Drawn = await after("the > focus 10 command row to draw", (v) =>
+    v.titles.includes("> focus 10"),
+  );
+  check(
+    "typing > focus 10 displays the minute row",
+    focus10Drawn.titles[0] === "> focus 10",
+    focus10Drawn.titles.join(" | "),
+  );
+  await press("enter");
+  const focus10Ran = await after(
+    "Enter on > focus 10 to invoke floaty_palette_run",
+    (v) => of(v, "floaty_palette_run").length > of(focusRan, "floaty_palette_run").length,
+  );
+  const focus10Call = of(focus10Ran, "floaty_palette_run").at(-1);
+  check(
+    "Enter on > focus 10 passes 10 minutes as the action payload",
+    focus10Call?.args?.hit?.kind === "command" &&
+      focus10Call?.args?.hit?.command?.kind === "focus_start" &&
+      focus10Call?.args?.hit?.command?.payload === "10",
+    JSON.stringify(focus10Call?.args?.hit ?? null),
+  );
+
+  // Command mode: > focus pause
+  await press("ctrl+a");
+  await session.send("Input.insertText", { text: "> focus pause" });
+  const pauseDrawn = await after("the > focus pause command row to draw", (v) =>
+    v.titles.includes("> focus pause"),
+  );
+  check(
+    "typing > focus pause displays the pause row",
+    pauseDrawn.titles[0] === "> focus pause",
+    pauseDrawn.titles.join(" | "),
+  );
+  await press("enter");
+  const pauseRan = await after(
+    "Enter on > focus pause to invoke floaty_palette_run",
+    (v) => of(v, "floaty_palette_run").length > of(focus10Ran, "floaty_palette_run").length,
+  );
+  const pauseCall = of(pauseRan, "floaty_palette_run").at(-1);
+  check(
+    "Enter on > focus pause runs focus_pause",
+    pauseCall?.args?.hit?.command?.kind === "focus_pause",
+    JSON.stringify(pauseCall?.args?.hit ?? null),
+  );
+
+  // Command mode: > focus stop
+  await press("ctrl+a");
+  await session.send("Input.insertText", { text: "> focus stop" });
+  const stopDrawn = await after("the > focus stop command row to draw", (v) =>
+    v.titles.includes("> focus stop"),
+  );
+  check(
+    "typing > focus stop displays the stop row",
+    stopDrawn.titles[0] === "> focus stop",
+    stopDrawn.titles.join(" | "),
+  );
+  await press("enter");
+  const stopRan = await after(
+    "Enter on > focus stop to invoke floaty_palette_run",
+    (v) => of(v, "floaty_palette_run").length > of(pauseRan, "floaty_palette_run").length,
+  );
+  const stopCall = of(stopRan, "floaty_palette_run").at(-1);
+  check(
+    "Enter on > focus stop runs focus_stop",
+    stopCall?.args?.hit?.command?.kind === "focus_stop",
+    JSON.stringify(stopCall?.args?.hit ?? null),
+  );
+
+  // Command mode: unknown command > bogus
+  await press("ctrl+a");
+  await session.send("Input.insertText", { text: "> bogus" });
+  const bogusDrawn = await after("unknown command row to draw", (v) =>
+    v.titles.includes("> bogus"),
+  );
+  check(
+    "unknown command displays error/usage row with command kind",
+    bogusDrawn.titles[0] === "> bogus",
+    bogusDrawn.titles.join(" | "),
+  );
+  await press("enter");
+  const bogusNote = await after("Enter on non-runnable command row surfaces error note", (v) =>
+    v.note.includes("this command row is not runnable"),
+  );
+  check(
+    "Enter on non-runnable command row surfaces error note without crashing",
+    bogusNote.note.includes("this command row is not runnable"),
+    JSON.stringify(bogusNote.note),
+  );
 
   await press("escape");
   const hid = await after(

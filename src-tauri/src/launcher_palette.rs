@@ -59,6 +59,10 @@ pub(crate) fn palette_caption(name: &str, is_dir: bool) -> String {
 /// name, not just a program. A floatie that stands for a file already listed from
 /// the root is skipped: one desktop entry, one row.
 pub(crate) fn palette_search(app: &AppHandle, query: &str) -> Vec<palette::PaletteHit> {
+    let trimmed = query.trim();
+    if trimmed.starts_with('>') {
+        return search_actions(app, trimmed);
+    }
     let started = std::time::Instant::now();
     let settings = load_settings(app);
     let mut candidates: Vec<(String, palette::PaletteHit)> = Vec::new();
@@ -118,6 +122,7 @@ pub(crate) fn palette_search(app: &AppHandle, query: &str) -> Vec<palette::Palet
                     icon,
                     id: Some(rec.id.clone()),
                     path,
+                    command: None,
                 },
             ));
         }
@@ -146,6 +151,7 @@ pub(crate) fn palette_search(app: &AppHandle, query: &str) -> Vec<palette::Palet
                         icon: String::new(),
                         id: None,
                         path: Some(path),
+                        command: None,
                     },
                 ));
             }
@@ -169,6 +175,7 @@ pub(crate) fn palette_search(app: &AppHandle, query: &str) -> Vec<palette::Palet
                 icon: String::new(),
                 id: None,
                 path: Some(entry.path),
+                command: None,
             },
         ));
     }
@@ -243,6 +250,9 @@ pub(crate) async fn floaty_palette_run(
     app: AppHandle,
 ) -> Result<PaletteRun, String> {
     palette::hide(&app);
+    if hit.kind == "command" {
+        return run_action(&app, hit).await;
+    }
     let path = hit.path.clone().unwrap_or_default();
     match hit.kind.as_str() {
         "app" | "file" | "folder" => {

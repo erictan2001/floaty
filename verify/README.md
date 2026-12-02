@@ -100,6 +100,15 @@ move. `floaty_install_plugin` and `floaty_rescan_plugins` reload every window, w
 destroys the evaluation that awaited them: call those un-awaited and read the
 outcome from `%APPDATA%\com.floaty.app\floaty.log` and from disk.
 
+`floaty_focus_state` / `floaty_focus_toggle` / `floaty_focus_stop` and the scene
+commands are ordinary IPC, so a running app can be read for the current focus phase, but
+the palette and settings probes exercise them through their pages against stubs. A second
+`npm run tauri dev` cannot run beside the user's app — the single-instance plugin holds the
+mutex and the new process exits — so a full-app fixture check is reported as blocked
+rather than forced. `verify/palette.mjs` types `>` commands with real key events and
+asserts the exact typed action handed to `floaty_palette_run`, including `> focus`,
+`> focus 10`, `> focus pause` and `> focus stop`.
+
 ### The first-run screen
 
 A store that has never answered the first-run question blocks (ADR 0004): the overlay

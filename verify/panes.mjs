@@ -31,9 +31,15 @@ const shiny = process.argv.includes("--shot");
 const only = process.argv.slice(3).filter((a) => !a.startsWith("--"));
 
 /** The panes a run covers; `npm run verify:panes -- http://localhost:1420 desktop`. */
-export const PANES = ["general", "desktop", "add", "motion", "plugins", "diagnostics"].filter(
-  (pane) => only.length === 0 || only.includes(pane),
-);
+export const PANES = [
+  "general",
+  "scenes",
+  "desktop",
+  "add",
+  "motion",
+  "plugins",
+  "diagnostics",
+].filter((pane) => only.length === 0 || only.includes(pane));
 
 /**
  * The stub. Keep it honest about *shape*: a field a real command returns but this
@@ -49,6 +55,11 @@ export const STUB = `(() => {
     source: "builtin", entry: null, version: "", author: "", api_version: 2, trusted: true,
   }, extra || {});
   const widget = (id, kind, data) => ({ id, kind, x: 40, y: 60, data: data || {} });
+  let scenes = [
+    { id: "scene-1", name: "Work", count: 4, updated_at: 1711111111 },
+    { id: "scene-2", name: "Focus", count: 2, updated_at: 1711112222 },
+  ];
+  let nextSceneId = 3;
   const settings = {
     gravity: 2600, bounce: 0.45, single_click: "drop", double_click: "launch",
     live2d_root: "", files_root: "C:\\\\Users\\\\erict\\\\OneDrive\\\\Desktop", disabled: [],
@@ -91,11 +102,6 @@ export const STUB = `(() => {
         { name: "Visual Studio Code", path: "C:\\\\Code.lnk", source: "Desktop" },
       ];
       case "floaty_scan_models": return [{ name: "hiyori", path: "C:\\\\models\\\\hiyori", folder: "hiyori" }];
-      case "floaty_inspect_plugin": return {
-        id: "countdown", name: "Countdown", version: "1.1.0", author: "you",
-        description: "Counts down to a date you pick.", api_version: 1, add_label: "+ countdown",
-        files: 2, size_bytes: 4211, installed_version: "1.0.0", relation: "upgrade",
-      };
       case "floaty_uninstall_plugin": return { id: "countdown", files: 2, recycled_to: "C:\\\\plugins\\\\countdown" };
       // Mirrors diagnostics::Report: every field the real command returns, so a
       // field this stub forgot cannot pass here and break in the app.
@@ -146,6 +152,59 @@ export const STUB = `(() => {
         hide_in_fullscreen: true, quiet_when_idle: true, idle_minutes: 10,
       };
       case "floaty_sync_files": return { added: 0, removed: 0, refreshed: 0 };
+      case "floaty_scene_list": return scenes.map((s) => ({ ...s }));
+      case "floaty_scene_save": {
+        const name = (args && args.name ? args.name : "").trim();
+        if (!name) throw new Error("scene name cannot be empty");
+        if (scenes.some((s) => s.name.toLowerCase() === name.toLowerCase())) {
+          throw new Error("duplicate scene name");
+        }
+        const item = {
+          id: "scene-" + (nextSceneId++),
+          name,
+          count: 6,
+          updated_at: Math.floor(Date.now() / 1000),
+        };
+        scenes.push(item);
+        return { ...item };
+      }
+      case "floaty_scene_update": {
+        const id = args && args.id;
+        const scene = scenes.find((s) => s.id === id);
+        if (!scene) throw new Error("scene not found: " + id);
+        scene.count = 6;
+        scene.updated_at = Math.floor(Date.now() / 1000);
+        return { ...scene };
+      }
+      case "floaty_scene_rename": {
+        const id = args && args.id;
+        const name = (args && args.name ? args.name : "").trim();
+        if (!name) throw new Error("scene name cannot be empty");
+        const scene = scenes.find((s) => s.id === id);
+        if (!scene) throw new Error("scene not found: " + id);
+        if (scenes.some((s) => s.id !== id && s.name.toLowerCase() === name.toLowerCase())) {
+          throw new Error("duplicate scene name");
+        }
+        scene.name = name;
+        scene.updated_at = Math.floor(Date.now() / 1000);
+        return { ...scene };
+      }
+      case "floaty_scene_delete": {
+        const id = args && args.id;
+        const idx = scenes.findIndex((s) => s.id === id);
+        if (idx === -1) throw new Error("scene not found: " + id);
+        scenes.splice(idx, 1);
+        return null;
+      }
+      case "floaty_scene_apply": {
+        const id = args && args.id;
+        const scene = scenes.find((s) => s.id === id);
+        if (!scene) throw new Error("scene not found: " + id);
+        if (id === "scene-2") {
+          return { id: scene.id, name: scene.name, applied: 0, missing: 0 };
+        }
+        return { id: scene.id, name: scene.name, applied: scene.count, missing: 0 };
+      }
       case "floaty_icon": return "";
       case "plugin:event|listen": return 1;
       case "plugin:event|emit": return null;
@@ -159,12 +218,17 @@ export const STUB = `(() => {
     }
   };
   window.__CALLS__ = [];
+  window.__INVOCATIONS__ = [];
   window.__TAURI_INTERNALS__ = {
     metadata: { currentWindow: { label: "settings" }, currentWebview: { label: "settings" } },
     transformCallback: (cb) => { const id = nextCb++; callbacks.set(id, cb); return id; },
     unregisterCallback: (id) => callbacks.delete(id),
     convertFileSrc: (p) => "http://asset.localhost/" + encodeURIComponent(p),
-    invoke: async (cmd, args) => { window.__CALLS__.push(cmd); return answer(cmd, args); },
+    invoke: async (cmd, args) => {
+      window.__CALLS__.push(cmd);
+      window.__INVOCATIONS__.push({ cmd, args: args ? JSON.parse(JSON.stringify(args)) : args });
+      return answer(cmd, args);
+    },
   };
   window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener: () => undefined };
 })()`;
@@ -349,6 +413,295 @@ try {
     console.log(
       `${captured ? "ok  " : "FAIL"} general  key capture value=${JSON.stringify(capture.value)} ` +
         `focused=${capture.focused} status=${JSON.stringify(capture.status)}`,
+    );
+  }
+
+  // Scenes pane: stateful CRUD, inline rename with real keys, apply, and inline confirmations.
+  if (PANES.includes("scenes")) {
+    await session.send("Page.navigate", { url: `${base}/settings.html?pane=scenes#/scenes` });
+    await drawUntil("#/scenes");
+
+    // Check initial state
+    const initial = await session.evaluate(`(() => {
+      const cards = [...document.querySelectorAll(".set-item")].map((c) => ({
+        label: c.querySelector(".set-label")?.textContent?.trim(),
+        sub: c.querySelector(".set-sub")?.textContent?.trim(),
+      }));
+      return {
+        hasWork: cards.some((c) => c.label === "Work"),
+        hasFocus: cards.some((c) => c.label === "Focus"),
+      };
+    })()`);
+
+    // 1. Focused input survival on background reload (Requirement 4)
+    const focusSurvives = await session.evaluate(`(async () => {
+      const input = document.querySelector(".set-group input.search");
+      if (!input) return false;
+      input.focus();
+      input.value = "PreserveMe";
+      const url = performance
+        .getEntriesByType("resource")
+        .map((e) => e.name)
+        .find((name) => name.includes("/src/settings/store.ts"));
+      const store = await import(url);
+      await store.reloadScenes();
+      await new Promise((r) => setTimeout(r, 200));
+      const kept = input.isConnected && document.activeElement === input && input.value === "PreserveMe";
+      input.value = "";
+      input.blur();
+      return kept;
+    })()`);
+
+    // 2. Exercise Save: type "Reading" and click "save current layout"
+    await session.evaluate(`(() => {
+      const input = document.querySelector(".set-group input.search");
+      if (input) {
+        input.focus();
+        input.value = "Reading";
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      }
+    })()`);
+    await session.evaluate(`(() => {
+      const btn = [...document.querySelectorAll("button")].find((b) =>
+        b.textContent.trim().includes("save current layout"),
+      );
+      btn?.click();
+    })()`);
+    await new Promise((r) => setTimeout(r, 300));
+
+    // 3. Exercise Apply:
+    // (a) Exact no-op on "Focus" (applied=0) -> reports "no layout changes were needed"
+    await session.evaluate(`(() => {
+      const focusCard = [...document.querySelectorAll(".set-item")].find((c) =>
+        c.querySelector(".set-label")?.textContent?.trim() === "Focus",
+      );
+      const applyBtn = [...(focusCard?.querySelectorAll("button") ?? [])].find((b) =>
+        b.textContent.trim() === "apply",
+      );
+      applyBtn?.click();
+    })()`);
+    await new Promise((r) => setTimeout(r, 300));
+    const noOpStatus = await session.evaluate(
+      `document.querySelector(".set-status")?.textContent?.trim() || ""`,
+    );
+
+    // (b) Layout change on "Work" (applied=4) -> reports "4 floaties changed"
+    await session.evaluate(`(() => {
+      const workCard = [...document.querySelectorAll(".set-item")].find((c) =>
+        c.querySelector(".set-label")?.textContent?.trim() === "Work",
+      );
+      const applyBtn = [...(workCard?.querySelectorAll("button") ?? [])].find((b) =>
+        b.textContent.trim() === "apply",
+      );
+      applyBtn?.click();
+    })()`);
+    await new Promise((r) => setTimeout(r, 300));
+    const changedStatus = await session.evaluate(
+      `document.querySelector(".set-status")?.textContent?.trim() || ""`,
+    );
+
+    // 4. Exercise Update with inline confirmation and cancel:
+    // Click "update" on "Work" -> inline confirmation appears
+    await session.evaluate(`(() => {
+      const workCard = [...document.querySelectorAll(".set-item")].find((c) =>
+        c.querySelector(".set-label")?.textContent?.trim() === "Work",
+      );
+      const updateBtn = [...(workCard?.querySelectorAll("button") ?? [])].find((b) =>
+        b.textContent.trim() === "update",
+      );
+      updateBtn?.click();
+    })()`);
+    await new Promise((r) => setTimeout(r, 150));
+
+    // Cancel overwrite first
+    await session.evaluate(`(() => {
+      const cancelBtn = [...document.querySelectorAll(".set-item button")].find((b) =>
+        b.textContent.trim() === "cancel",
+      );
+      cancelBtn?.click();
+    })()`);
+    await new Promise((r) => setTimeout(r, 150));
+
+    const updateCancelled = await session.evaluate(`(() => {
+      const calls = window.__INVOCATIONS__ || [];
+      return !calls.some((c) => c.cmd === "floaty_scene_update");
+    })()`);
+
+    // Re-open update and confirm overwrite
+    await session.evaluate(`(() => {
+      const workCard = [...document.querySelectorAll(".set-item")].find((c) =>
+        c.querySelector(".set-label")?.textContent?.trim() === "Work",
+      );
+      const updateBtn = [...(workCard?.querySelectorAll("button") ?? [])].find((b) =>
+        b.textContent.trim() === "update",
+      );
+      updateBtn?.click();
+    })()`);
+    await new Promise((r) => setTimeout(r, 150));
+
+    await session.evaluate(`(() => {
+      const confirmBtn = [...document.querySelectorAll("button")].find((b) =>
+        b.textContent.trim() === "overwrite",
+      );
+      confirmBtn?.click();
+    })()`);
+    await new Promise((r) => setTimeout(r, 300));
+
+    // 5. Exercise Rename with Escape cancel and real Enter key:
+    // Click "rename" on "Work" -> cancel with Escape
+    await session.evaluate(`(() => {
+      const workCard = [...document.querySelectorAll(".set-item")].find((c) =>
+        c.querySelector(".set-label")?.textContent?.trim() === "Work",
+      );
+      const renameBtn = [...(workCard?.querySelectorAll("button") ?? [])].find((b) =>
+        b.textContent.trim() === "rename",
+      );
+      renameBtn?.click();
+    })()`);
+    await new Promise((r) => setTimeout(r, 150));
+
+    await session.key("escape");
+    await new Promise((r) => setTimeout(r, 150));
+
+    const renameCancelled = await session.evaluate(`(() => {
+      const renameInput = document.querySelector(".set-item input.search");
+      const calls = window.__INVOCATIONS__ || [];
+      return !renameInput && !calls.some((c) => c.cmd === "floaty_scene_rename");
+    })()`);
+
+    // Click "rename" again, type "Deep Work", commit with Enter key
+    await session.evaluate(`(() => {
+      const workCard = [...document.querySelectorAll(".set-item")].find((c) =>
+        c.querySelector(".set-label")?.textContent?.trim() === "Work",
+      );
+      const renameBtn = [...(workCard?.querySelectorAll("button") ?? [])].find((b) =>
+        b.textContent.trim() === "rename",
+      );
+      renameBtn?.click();
+    })()`);
+    await new Promise((r) => setTimeout(r, 150));
+
+    await session.evaluate(`(() => {
+      const renameInput = document.querySelector(".set-item input.search");
+      if (renameInput) {
+        renameInput.focus();
+        renameInput.value = "Deep Work";
+        renameInput.dispatchEvent(new Event("input", { bubbles: true }));
+      }
+    })()`);
+    await session.key("enter");
+    await new Promise((r) => setTimeout(r, 300));
+
+    // 6. Exercise Delete with inline confirmation and cancel:
+    // Click "delete" on "Focus" -> cancel first
+    await session.evaluate(`(() => {
+      const focusCard = [...document.querySelectorAll(".set-item")].find((c) =>
+        c.querySelector(".set-label")?.textContent?.trim() === "Focus",
+      );
+      const deleteBtn = [...(focusCard?.querySelectorAll("button") ?? [])].find((b) =>
+        b.textContent.trim() === "delete",
+      );
+      deleteBtn?.click();
+    })()`);
+    await new Promise((r) => setTimeout(r, 150));
+
+    await session.evaluate(`(() => {
+      const cancelBtn = [...document.querySelectorAll(".set-item button")].find((b) =>
+        b.textContent.trim() === "cancel",
+      );
+      cancelBtn?.click();
+    })()`);
+    await new Promise((r) => setTimeout(r, 150));
+
+    const deleteCancelled = await session.evaluate(`(() => {
+      const calls = window.__INVOCATIONS__ || [];
+      const focusCard = [...document.querySelectorAll(".set-item")].find((c) =>
+        c.querySelector(".set-label")?.textContent?.trim() === "Focus",
+      );
+      return !!focusCard && !calls.some((c) => c.cmd === "floaty_scene_delete");
+    })()`);
+
+    // Click "delete" on "Focus" again -> confirm delete
+    await session.evaluate(`(() => {
+      const focusCard = [...document.querySelectorAll(".set-item")].find((c) =>
+        c.querySelector(".set-label")?.textContent?.trim() === "Focus",
+      );
+      const deleteBtn = [...(focusCard?.querySelectorAll("button") ?? [])].find((b) =>
+        b.textContent.trim() === "delete",
+      );
+      deleteBtn?.click();
+    })()`);
+    await new Promise((r) => setTimeout(r, 150));
+
+    await session.evaluate(`(() => {
+      const confirmCard = [...document.querySelectorAll(".set-item")].find((c) =>
+        c.querySelector(".set-warn"),
+      );
+      const confirmDeleteBtn = confirmCard?.querySelector(".set-actions button.danger-btn");
+      confirmDeleteBtn?.click();
+    })()`);
+    await new Promise((r) => setTimeout(r, 300));
+
+    // 7. Assert invocations, no double-submit, and resulting visible state
+    const verdict = await session.evaluate(`(() => {
+      const calls = window.__INVOCATIONS__ || [];
+      const saveCalls = calls.filter((c) => c.cmd === "floaty_scene_save");
+      const applyCalls = calls.filter((c) => c.cmd === "floaty_scene_apply");
+      const updateCalls = calls.filter((c) => c.cmd === "floaty_scene_update");
+      const renameCalls = calls.filter((c) => c.cmd === "floaty_scene_rename");
+      const deleteCalls = calls.filter((c) => c.cmd === "floaty_scene_delete");
+
+      const cardLabels = [...document.querySelectorAll(".set-item .set-label")].map((l) =>
+        l.textContent.trim(),
+      );
+      const statusText = document.querySelector(".set-status")?.textContent?.trim() || "";
+
+      return {
+        saveArg: saveCalls.length === 1 && saveCalls[0]?.args?.name === "Reading",
+        applyArg:
+          applyCalls.length === 2 &&
+          applyCalls.some((c) => c?.args?.id === "scene-1") &&
+          applyCalls.some((c) => c?.args?.id === "scene-2"),
+        updateArg: updateCalls.length === 1 && updateCalls[0]?.args?.id === "scene-1",
+        renameArg:
+          renameCalls.length === 1 &&
+          renameCalls[0]?.args?.id === "scene-1" &&
+          renameCalls[0]?.args?.name === "Deep Work",
+        deleteArg: deleteCalls.length === 1 && deleteCalls[0]?.args?.id === "scene-2",
+        hasDeepWork: cardLabels.includes("Deep Work"),
+        hasReading: cardLabels.includes("Reading"),
+        noFocus: !cardLabels.includes("Focus"),
+        statusText,
+      };
+    })()`);
+
+    const noOpPassed = noOpStatus.includes("no layout changes were needed");
+    const changedPassed = changedStatus.includes("4 floaties changed");
+
+    const scenesPassed =
+      initial.hasWork &&
+      initial.hasFocus &&
+      focusSurvives &&
+      updateCancelled &&
+      renameCancelled &&
+      deleteCancelled &&
+      verdict.saveArg &&
+      verdict.applyArg &&
+      verdict.updateArg &&
+      verdict.renameArg &&
+      verdict.deleteArg &&
+      verdict.hasDeepWork &&
+      verdict.hasReading &&
+      verdict.noFocus &&
+      noOpPassed &&
+      changedPassed;
+
+    if (!scenesPassed) problems.push("scenes (crud/interactions)");
+    console.log(
+      `${scenesPassed ? "ok  " : "FAIL"} scenes   save=${verdict.saveArg} apply=${verdict.applyArg} ` +
+        `update=${verdict.updateArg} rename=${verdict.renameArg} delete=${verdict.deleteArg} ` +
+        `deepWork=${verdict.hasDeepWork} reading=${verdict.hasReading} deletedFocus=${verdict.noFocus} ` +
+        `focusSurvives=${focusSurvives} noOp=${noOpPassed} changed=${changedPassed}`,
     );
   }
 } finally {

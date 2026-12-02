@@ -91,6 +91,33 @@ normal windows, persisted per widget), or remove it. "Stay on the desktop"
 (General section) keeps floaties visible through Win+D instead of minimising with
 everything else.
 
+## Scenes, commands and focus
+
+**Scenes** are named layouts. Saving captures only presentation — where each floatie is,
+the size it had if it had ever been resized, which overlay layer it lives on, and its
+pinned/arranged flags. Content is never captured, so applying a scene cannot replace a
+note's text, a file's target, a folder's items or a plugin's data. A floatie created after
+the scene was saved is left alone; one that has since been deleted is counted as missing
+and not resurrected. Applying a scene that changes nothing is a visible no-op, and a real
+change is one undo step. Scenes live in
+`%APPDATA%\com.floaty.app\floaty-scenes.json`.
+
+**Command mode.** Typing `>` in the launcher switches the list to commands: `tidy`,
+`undo`, `redo`, `note <text>`, `scene save <name>`, `scene <name>`, and `focus…`. A bare
+`>` shows the list. Every row carries a typed action built by the backend, and only that
+action is runnable — the page cannot name an IPC command.
+
+**Focus Flow** is one pomodoro session per app, not one timer per clock. Rust owns the
+phase, the wall-clock deadline and the round count; every clock renders the same state, so
+remounting or adding a clock cannot start a second session. `> focus` starts 25 minutes
+with a 5-minute break, `> focus 40` uses 40 minutes, `> focus pause` pauses or resumes, and
+`> focus stop` ends it. If a scene named `Focus` exists, it is applied once when the first
+focus starts. While focusing, desktop motion is written as `animation_mode = static` and
+`animated_ratio = 0`; the values replaced are handed back at the first break or at stop,
+but only if you have not changed them yourself since. The active session is in memory, so
+restarting Floaty ends it. The `Focus` scene is not reapplied every round, and the old
+layout is not restored automatically at stop.
+
 ## Windows and layers
 
 - `desktop-overlay` — one full-screen transparent window holding every floatie

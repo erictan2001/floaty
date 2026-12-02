@@ -24,7 +24,24 @@ const SAVE_DEBOUNCE_MS = 250;
 let settingsState: FloatSettings = { ...DEFAULT_SETTINGS };
 let widgetState: WidgetRecord[] = [];
 let pluginState: PluginManifestEntry[] = [];
+let sceneState: SceneSummary[] = [];
+let scenesLoadedState = false;
+let sceneLoadError: string | null = null;
 const listeners = new Set<() => void>();
+
+export interface SceneSummary {
+  id: string;
+  name: string;
+  count: number;
+  updated_at: number;
+}
+
+export interface SceneApplyReport {
+  id: string;
+  name: string;
+  applied: number;
+  missing: number;
+}
 
 export function settings(): FloatSettings {
   return settingsState;
@@ -36,6 +53,18 @@ export function widgets(): readonly WidgetRecord[] {
 
 export function plugins(): readonly PluginManifestEntry[] {
   return pluginState;
+}
+
+export function scenes(): readonly SceneSummary[] {
+  return sceneState;
+}
+
+export function scenesLoaded(): boolean {
+  return scenesLoadedState;
+}
+
+export function sceneError(): string | null {
+  return sceneLoadError;
 }
 
 /** Kinds the user turned off: no quick-add button, no row in the list. */
@@ -71,6 +100,20 @@ export async function reloadPlugins(): Promise<void> {
   const list = await safe("load plugins", () => invoke<PluginManifestEntry[]>("floaty_plugins"));
   if (!list || JSON.stringify(list) === JSON.stringify(pluginState)) return;
   pluginState = list;
+  notify();
+}
+
+export async function reloadScenes(): Promise<void> {
+  const list = await safe("load scenes", () => invoke<SceneSummary[]>("floaty_scene_list"));
+  scenesLoadedState = true;
+  if (!list) {
+    sceneLoadError = "failed to load scenes";
+    notify();
+    return;
+  }
+  sceneLoadError = null;
+  if (JSON.stringify(list) === JSON.stringify(sceneState)) return;
+  sceneState = list;
   notify();
 }
 
