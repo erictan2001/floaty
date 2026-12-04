@@ -27,8 +27,9 @@ const EVERY_MS = 5 * 60 * 1000;
 
 export default {
   async mount(root, id, api) {
-    const style = document.createElement("style");
-    style.textContent = CSS;
+    // apiVersion 4: the production build's CSP refuses a <style> element created by a
+    // script, so the CSS goes through the api (a constructed stylesheet) instead.
+    api.style(id, CSS);
 
     const wrap = document.createElement("div");
     wrap.className = "zen-wrap";
@@ -38,7 +39,7 @@ export default {
     const text = document.createElement("div");
     text.className = "zen-text";
     wrap.append(title, text);
-    root.append(style, wrap);
+    root.append(wrap);
 
     const rec = await api.record.load(id);
     if (!rec) {

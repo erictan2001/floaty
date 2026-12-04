@@ -1,5 +1,6 @@
 import "./style.css";
 import { loadPlugins, pluginApi, pluginFor, widgetApi } from "./widgets/plugin";
+import { adoptBlockedStyles } from "./widgets/style";
 import { startHeartbeat } from "./widgets/lib";
 
 const app = document.getElementById("app");
@@ -26,7 +27,12 @@ if (app) {
     if (id) startHeartbeat(`widget-${id}`);
     void loadPlugins().then(() => {
       const plugin = pluginFor(kind);
-      if (plugin && id) plugin.mount(app, id, pluginApi(kind));
+      if (!plugin || !id) return;
+      // A plugin that appends <style> instead of calling api.style is refused by the
+      // production CSP; adopt it here too, since this window draws a widget directly.
+      void Promise.resolve(plugin.mount(app, id, pluginApi(kind))).then(() =>
+        adoptBlockedStyles(app),
+      );
     });
   }
   // "manager" hidden window and unknown routes intentionally render nothing

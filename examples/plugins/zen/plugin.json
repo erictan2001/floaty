@@ -4,7 +4,7 @@
   "description": "A line from GitHub's Zen, fetched from the internet every few minutes. The one outside request a plugin may make: its address is declared in this file, and Floaty fetches it, never the widget.",
   "version": "1.0.0",
   "author": "floaty examples",
-  "apiVersion": 3,
+  "apiVersion": 4,
   "entry": "index.js",
   "size": { "w": 260, "h": 120 },
   "resizable": true,

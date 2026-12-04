@@ -124,7 +124,7 @@ Two files. No build step, no dependencies, no floaty source.
 | `name` | yes | Shown in the settings list. |
 | `description` | no | Shown under the name. |
 | `version`, `author` | no | Shown in the settings list. |
-| `apiVersion` | yes | `1`, `2` or `3` on this build. The format is additive: 2 adds `notify`, `every`, `after` and `on` to the widget api, and 3 adds `api.source` and `sources` (see the sections below). A manifest that says an older number gets the surface it was written against, and everything else works unchanged. A number *newer* than the build understands is refused, with the range it does speak. |
+| `apiVersion` | yes | `1`, `2`, `3` or `4` on this build. The format is additive: 2 adds `notify`, `every`, `after` and `on` to the widget api, 3 adds `api.source` and `sources`, and 4 adds `api.style` (see the sections below). A manifest that says an older number gets the surface it was written against, and everything else works unchanged. A number *newer* than the build understands is refused, with the range it does speak. |
 | `entry` | no | Module file, default `index.js`. Must stay inside the plugin folder. |
 | `size` | yes | Size a fresh widget gets, in logical pixels (60–4000). |
 | `resizable` | no | `true` lets the user drag a size grip; `false` pins it to `size`. |
@@ -267,20 +267,50 @@ everywhere:
 What a plugin can send to the internet is therefore the fixed address and the moment it asked.
 The approval lists every address so you can judge that.
 
+#### `apiVersion` 4
+
+A manifest that says `"apiVersion": 4` gets one more member. Nothing it had before changed
+shape.
+
+| Member | What it does |
+| --- | --- |
+| `api.style(id, css)` | Install a block of CSS for the widget `id`. It is applied as a constructed stylesheet, so it works in the installed build where the CSP refuses `<style>` elements a script creates. It is removed with the widget; the returned function removes it early. |
+
+A `<style>` element was the old way to style a widget, and it still works in `tauri dev`.
+In the installed build it does not: `style-src 'self'` refuses it, so the widget draws
+unstyled. `api.style` is the same CSS through CSSOM, which `style-src` does not govern:
+
+```js
+async mount(root, id, api) {
+  const remove = api.style(id, `.cd-wrap { background: var(--panel-bg); }`);
+  // ...build the widget...
+  return remove; // optional: the widget's own cleanup removes it too
+}
+```
+
+Floaty also adopts `<style>` elements an older plugin appends to its own widget, so an
+installed plugin written before this version keeps looking right. New plugins should use
+`api.style`, which also updates cleanly when a widget is remounted.
+
 #### The plugin API version
 
 `apiVersion` is a compatibility number, separate from floaty's own version: the app can
-be 0.3.0 while the plugin API is 3. It is `PLUGIN_API_VERSION` in
+be 0.3.2 while the plugin API is 4. It is `PLUGIN_API_VERSION` in
 `src-tauri/src/plugins.rs`, mirrored by `WIDGET_API_VERSION` in `src/widgets/plugin.ts`
 and kept in step by `scripts/check-plugins.mjs`.
 
 It changes only when the surface a plugin sees changes. A break needs three things, not
 one: the bump, a line in [CHANGELOG.md](../CHANGELOG.md), and a deprecation window of one
 release, during which a manifest carrying the old number still loads and is warned about
-rather than refused. Version 3 is the bump for the `api.settings()` change in the changelog. Manifests that say 1 or 2 still load with the surface they were written against, and the log flags each plugin written against an older number, so an old one is easy to find.
+rather than refused. Version 4 is the bump for `api.style`; version 3 was the bump for the
+`api.settings()` change in the changelog. Manifests that say 1, 2 or 3 still load with the
+surface they were written against, and the log flags each plugin written against an older
+number, so an old one is easy to find.
 
-Style the widget yourself: size the container to `100%` and inject a `<style>`
-element from your module. To look like the built-in panels, build your card from
+Style the widget yourself: size the container to `100%` and install its CSS with
+`api.style(id, css)`. A `<style>` element looks right in `tauri dev` but the installed
+build's CSP refuses it (the widget draws unstyled there); `api.style` goes through CSSOM
+and works in both. To look like the built-in panels, build your card from
 the values the panels use — `linear-gradient(160deg, rgba(20,18,38,.84),
 rgba(28,24,52,.74))`, `1px solid rgba(255,255,255,.13)`, `16px` radius,
 `var(--card-shadow)` for the elevation, `#ece9ff` text with `tabular-nums`, small

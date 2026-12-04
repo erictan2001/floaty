@@ -25,6 +25,7 @@ import {
 import { floatie } from "./widgets/floatie";
 import { freeSpot, hasPlace, plan, type PlacementPlan } from "./widgets/placement";
 import { clearWidgetScope, loadPlugins, pluginApi, pluginFor, pluginKinds } from "./widgets/plugin";
+import { adoptBlockedStyles } from "./widgets/style";
 import { crossCheckPlugins, isDesktopItem, isPinned, pluginSize } from "./widgets/pluginManifest";
 
 /**
@@ -597,10 +598,23 @@ function mountDesktop(root: HTMLElement): void {
     try {
       void Promise.resolve(plugin.mount(slot, rec.id, pluginApi(rec.kind)))
         .then((cleanup) => {
-          if (typeof cleanup !== "function") return;
+          // A plugin written before `api.style` carries its CSS in a <style> element,
+          // which the production CSP refuses. Adopt what it appended so an installed
+          // copy looks right without needing a new release of the plugin.
+          const adopted = adoptBlockedStyles(slot);
+          const dispose = () => {
+            if (typeof cleanup === "function") {
+              try {
+                cleanup();
+              } catch {
+                /* a broken cleanup must not keep the adopted styles */
+              }
+            }
+            adopted();
+          };
           // A mount that finishes after the slot was removed must clean itself.
-          if (mountedSlots.has(rec.id)) disposers.set(rec.id, cleanup);
-          else cleanup();
+          if (mountedSlots.has(rec.id)) disposers.set(rec.id, dispose);
+          else dispose();
         })
         .catch((e: unknown) => {
           invoke("floaty_log", { msg: `[overlay] mount ${rec.id} failed: ${String(e)}` }).catch(

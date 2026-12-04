@@ -56,6 +56,10 @@ object `mount(root, id, api)` is handed, which is the surface documented in
   widget may read, and `api.source("zen")` returns its text. Floaty fetches it, at
   most once per the source's `every`, so the widget never sees the address. A manifest
   that says `3` gets it.
+- **A CSP-safe stylesheet** (zen) — `api.style(id, css)` installs the widget's CSS as a
+  constructed stylesheet. A `<style>` element a script appends works in `tauri dev` but is
+  refused by the installed build's `style-src 'self'`; the api goes through CSSOM. A manifest
+  that says `4` gets it, and older plugins that append `<style>` are adopted by the page.
 - **Acting on other floaties** (trail) — `api.invoke("floaty_list")` to read the
   desktop, `api.setPos` / `api.record.save` to move an item and keep its record
   in step, and `floaty_refresh` to make the ones already on screen re-read their

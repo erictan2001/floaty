@@ -261,9 +261,9 @@ pub fn find(kind: &str) -> Option<&'static PluginDef> {
 ///
 /// Additive: 2 adds the notification, timer and event members to the widget api,
 /// and a manifest that says 1 still loads with exactly the old surface. 3 adds
-/// `api.source` and the `sources` a manifest declares. Bumping this is how a
-/// *plugin* can tell which build it is running on.
-pub const PLUGIN_API_VERSION: u32 = 3;
+/// `api.source` and the `sources` a manifest declares; 4 adds `api.style`.
+/// Bumping this is how a *plugin* can tell which build it is running on.
+pub const PLUGIN_API_VERSION: u32 = 4;
 
 /// The oldest `apiVersion` still accepted.
 pub const PLUGIN_API_MIN: u32 = 1;
@@ -1545,7 +1545,9 @@ mod tests {
         // the data is data — an id is an id, and the line a log shows is derived from it
         assert_eq!(
             labels(&accepted),
-            vec!["countdown v1.2.0 (apiVersion 1 still loads; this build is 3)"]
+            vec![format!(
+                "countdown v1.2.0 (apiVersion 1 still loads; this build is {PLUGIN_API_VERSION})"
+            )]
         );
         assert_eq!(accepted[0].id, "countdown");
         assert_eq!(accepted[0].version, "1.2.0");

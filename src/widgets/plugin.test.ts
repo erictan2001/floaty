@@ -87,15 +87,20 @@ describe("Plugin Sandboxing and Scoped API", () => {
       installed("old", 1),
       installed("two", 2),
       installed("three", 3),
+      installed("four", 4),
       installed("zen", 3, ["zen"]),
     ]);
     await loadPluginManifest();
     expect(pluginApi("three").apiVersion).toBe(3);
+    expect(pluginApi("four").apiVersion).toBe(4);
     expect(pluginApi("three").source).toBeUndefined();
     expect(pluginApi("two").every).toBe(widgetApi.every);
     expect(pluginApi("old").every).not.toBe(widgetApi.every);
     expect(() => pluginApi("two").source?.("zen")).toThrow('api.source needs "apiVersion": 3');
     expect(() => pluginApi("old").source?.("zen")).toThrow('api.source needs "apiVersion": 3');
+    expect(typeof pluginApi("four").style).toBe("function");
+    expect(() => pluginApi("three").style("x", "*{}")).toThrow('api.style needs "apiVersion": 4');
+    expect(() => pluginApi("two").style("x", "*{}")).toThrow('api.style needs "apiVersion": 4');
     await pluginApi("zen").source?.("zen");
     expect(invoke).toHaveBeenCalledWith("floaty_source", { kind: "zen", name: "zen" });
   });

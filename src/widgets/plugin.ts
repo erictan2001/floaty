@@ -25,6 +25,7 @@ import { listen } from "@tauri-apps/api/event";
 import * as floaty from "./lib";
 import type { FloatSettings, MonitorArea, PinMenuOptions, WidgetRecord } from "./lib";
 import { floatie } from "./floatie";
+import { installStyles } from "./style";
 import { installedEntries, loadPluginManifest } from "./pluginManifest";
 import { notePlugin } from "./note";
 import { clockPlugin } from "./clock";
@@ -157,6 +158,17 @@ export interface WidgetApi {
    * The address is the manifest's: the page cannot choose it.
    */
   source?: (name: string) => Promise<string>;
+
+  // ---- apiVersion 4 ----
+  // Additive. The production CSP refuses `<style>` elements created by a script, so
+  // this is how a plugin carries CSS that works in the installed build as well as dev.
+
+  /**
+   * Install CSS for this widget. It is applied as a constructed stylesheet (which
+   * `style-src` does not refuse) and removed when the widget goes away. Returns a
+   * function that removes it early. `id` is the widget the styles belong to.
+   */
+  style: (id: string, css: string) => () => void;
 }
 
 /** The events a plugin may listen for, and the app event each is forwarded from. */
@@ -171,10 +183,11 @@ const FORWARDED: Array<[PluginEventName, string]> = [
   ["display", "floaty-display-changed"],
 ];
 
-/** What a widget owns: its timers, and who is listening to what. */
+/** What a widget owns: its timers, who is listening to what, and the styles it added. */
 interface Scope {
   timers: Set<number>;
   listeners: Map<PluginEventName, Set<(payload: unknown) => void>>;
+  styles: Set<() => void>;
 }
 
 const scopes = new Map<string, Scope>();
@@ -201,7 +214,7 @@ function sessionFor(id: string) {
 function scopeOf(id: string): Scope {
   let scope = scopes.get(id);
   if (!scope) {
-    scope = { timers: new Set(), listeners: new Map() };
+    scope = { timers: new Set(), listeners: new Map(), styles: new Set() };
     scopes.set(id, scope);
   }
   return scope;
@@ -226,6 +239,7 @@ export function clearWidgetScope(id: string): void {
   const scope = scopes.get(id);
   if (!scope) return;
   for (const timer of scope.timers) window.clearInterval(timer);
+  for (const remove of scope.styles) remove();
   scopes.delete(id);
 }
 
@@ -321,7 +335,7 @@ export interface FloatyPlugin {
  * `src-tauri/src/plugins.rs` — `scripts/check-plugins.mjs` reads both and fails
  * when they drift.
  */
-export const WIDGET_API_VERSION = 3;
+export const WIDGET_API_VERSION = 4;
 
 /** The api object handed to every `mount`. */
 export const widgetApi: WidgetApi = {
@@ -405,13 +419,33 @@ export const widgetApi: WidgetApi = {
       handlers?.delete(fn);
     };
   },
+  style: (id, css) => {
+    const scope = scopeOf(id);
+    const remove = installStyles(css);
+    scope.styles.add(remove);
+    return () => {
+      scope.styles.delete(remove);
+      remove();
+    };
+  },
 };
 
 /**
- * The surface a manifest that says `"apiVersion": 2` gets: this build's members, labelled 2.
- * `source` is apiVersion 3, so it refuses.
+ * The surface a manifest that says `"apiVersion": 3` gets: this build's members,
+ * labelled 3. `style` is apiVersion 4, so it refuses.
  */
-const v2Api: WidgetApi = { ...widgetApi, apiVersion: 2, source: refuse("source", 3) };
+const v3Api: WidgetApi = { ...widgetApi, apiVersion: 3, style: refuse("style", 4) };
+
+/**
+ * The surface a manifest that says `"apiVersion": 2` gets: this build's members, labelled 2.
+ * `source` is apiVersion 3 and `style` is 4, so both refuse.
+ */
+const v2Api: WidgetApi = {
+  ...widgetApi,
+  apiVersion: 2,
+  source: refuse("source", 3),
+  style: refuse("style", 4),
+};
 
 /**
  * The surface a manifest that says `"apiVersion": 1` gets.
@@ -427,6 +461,7 @@ const legacyApi: WidgetApi = {
   after: refuse("after"),
   on: refuse("on"),
   source: refuse("source", 3),
+  style: refuse("style", 4),
 };
 
 function refuse(what: string, version = 2): (...args: unknown[]) => never {
@@ -498,7 +533,7 @@ export function createScopedPluginApi(kind: string, baseApi: WidgetApi): WidgetA
 export function pluginApi(kind: string): WidgetApi {
   const entry = installedEntries().find((candidate) => candidate.id === kind);
   const version = entry?.api_version ?? WIDGET_API_VERSION;
-  const base = version >= 3 ? widgetApi : version === 2 ? v2Api : legacyApi;
+  const base = version >= 4 ? widgetApi : version === 3 ? v3Api : version === 2 ? v2Api : legacyApi;
   const isBuiltin = BUILTINS.some((p) => p.kind === kind);
   if (!isBuiltin) {
     const scoped = createScopedPluginApi(kind, base);

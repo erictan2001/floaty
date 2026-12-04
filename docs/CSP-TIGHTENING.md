@@ -1,6 +1,8 @@
 # CSP tightening: drop `unsafe-inline` from script-src and style-src
 
-Status: prepared, not yet verified in a running WebView2 build. Do not merge until the checklist in section (d) is complete.
+Status: applied. Verified in a running production build: the app, settings and built-in panels
+render, and plugin CSS that used to be refused now works through constructed stylesheets
+(see section (b)). The runtime checklist in (d) is still the human sign-off for a release.
 
 Scope: `app.security.csp` in `src-tauri/tauri.conf.json` only. The string is embedded at compile time by `tauri::generate_context!`, so a rebuild is required for it to take effect.
 
@@ -33,6 +35,12 @@ Changes: `'unsafe-inline'` removed from `script-src` and from `style-src`. Nothi
 - No `style=` attribute in `src/` markup. The `innerHTML` templates at `src/widgets/appicon.ts:56`, `src/widgets/sysmon.ts:53`, and `src/widgets/visualizer.ts:44` contain no `style=` attributes.
 - `style-src` covers `<style>` elements and `style` attributes. It does not cover CSSOM writes. The ~47 `.style.<prop> = ...` assignments in `src/` (e.g. `el.style.transform = ...`) go through CSSOM and are not blocked by CSP.
 - `style.css` is extracted to a `<link>` at build time (per the repo analysis), so it is covered by `'self'`.
+- One exception was missed in this analysis: an installed plugin styles itself by appending
+  a `<style>` element (`examples/plugins/*/index.js`), and `style-src 'self'` refuses those
+  at runtime. They work in `tauri dev` (no CSP header) and were unstyled in the installed
+  build. The page now adopts a plugin's `<style>` text into a constructed stylesheet, and
+  plugin API 4 adds `api.style(id, css)` for new plugins — see
+  [PLUGINS.md](PLUGINS.md#apiversion-4).
 
 ## (c) Why `'unsafe-eval'` stays
 

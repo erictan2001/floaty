@@ -11,6 +11,10 @@ The plugin API version is a different number with a policy of its own — see
 
 ### Added
 
+- **Plugin API 4: `api.style(id, css)`.** Installs a widget's CSS as a constructed
+  stylesheet, which works in the installed build where `style-src 'self'` refuses a
+  `<style>` element created by a script. Plugins that append `<style>` are still supported:
+  the overlay adopts those styles, so an installed copy keeps its panel.
 - **Scenes.** Save the current layout of the desktop under a name, then apply, update,
   rename or delete it in **Settings → Scenes** or with `> scene <name>`. A scene captures
   places, sizes, overlay layers and pinning only: it never touches notes, files, folders or
@@ -31,8 +35,11 @@ The plugin API version is a different number with a policy of its own — see
 
 ### Changed
 
-- **Plugin API version 3.** This build is the bump. It also marks the `api.settings()`
-  change from 0.2.0: `pet_speed` is no longer carried, and a plugin that read it gets
+- **Plugin API version 4.** This build's surface adds `api.style`. Version 3's `api.source`
+  and the older members are unchanged, and manifests that say 1, 2 or 3 still load with
+  the surface they were written against.
+- **Plugin API version 3.** Version 3 added `api.source` and `sources`, and marks the
+  `api.settings()` change from 0.2.0: `pet_speed` is no longer carried, and a plugin that read it gets
   `undefined`. Manifests that say 1 or 2 still load with the surface they were written
   against, and the log flags each plugin written against an older number.
 - **Installing, approving and removing a plugin are confirmed in native dialogs** that floaty

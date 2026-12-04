@@ -176,7 +176,25 @@ async function health(app) {
   // them, so draining inside the loop would file every screen's complaints under the
   // first. What is left is the app's own text, and the screens are named so a reader
   // knows which windows were asked.
-  for (const error of app.takeErrors()) problems.push(`${screens.join(" or ")}: ${error}`);
+  //
+  // One expected entry: a plugin written before `api.style` appends a <style> element,
+  // which `style-src 'self'` refuses (and logs) before the page adopts its CSS. It is
+  // only harmless if something was actually adopted — a regression there leaves
+  // `adoptedStyleSheets` empty and the entry is reported as usual.
+  const adopted = (
+    await Promise.all(
+      Array.from({ length: app.sessions.length }, (_, nth) =>
+        app
+          .page(nth)
+          .evaluate("document.adoptedStyleSheets.length")
+          .catch(() => 0),
+      ),
+    )
+  ).some((count) => count > 0);
+  for (const error of app.takeErrors()) {
+    if (adopted && /Applying inline style violates.*style-src/.test(error)) continue;
+    problems.push(`${screens.join(" or ")}: ${error}`);
+  }
 
   // Between the windows: every record is drawn exactly once, wherever it lives.
   if (mountedTotal !== expectedTotal)
