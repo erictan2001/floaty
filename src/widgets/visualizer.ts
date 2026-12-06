@@ -60,6 +60,7 @@ export function mountVisualizer(root: HTMLElement, id: string): () => void {
   let bands: number[] = new Array(28).fill(0); // smoothed, what we draw
   let target: number[] = new Array(28).fill(0); // latest from the backend
   let level = 0;
+  let targetLevel = 0;
   let lastEvent = 0;
   let silent = true;
   let rafId: number | undefined;
@@ -192,7 +193,7 @@ export function mountVisualizer(root: HTMLElement, id: string): () => void {
       const t = Math.min(1, (target[i] ?? 0) * g);
       bands[i] += (t - bands[i]) * 0.45;
     }
-    level += ((silent ? 0 : level) - level) * 0.2;
+    level += ((silent ? 0 : targetLevel) - level) * 0.2;
     wrap.style.setProperty("--viz-level", level.toFixed(3));
     draw();
     // stop when the audio has been quiet for a while: no more frames at all
@@ -226,29 +227,41 @@ export function mountVisualizer(root: HTMLElement, id: string): () => void {
   });
   wrap.addEventListener("contextmenu", (e) => e.preventDefault());
 
-  window.addEventListener("resize", () => {
+  const onResize = () => {
     resizeCanvas();
     lastDraw = 0;
     schedule();
-  });
-  document.addEventListener("visibilitychange", () => {
+  };
+  const onVisibility = () => {
     if (!document.hidden) schedule();
-  });
+  };
+  window.addEventListener("resize", onResize);
+  document.addEventListener("visibilitychange", onVisibility);
 
+  let unlistenAudio: (() => void) | undefined;
   void listen<AudioLevels>("floaty-audio-levels", (e) => {
     const p = e.payload;
     if (!p || !Array.isArray(p.bands)) return;
     target = p.bands;
     if (bands.length !== p.bands.length) bands = new Array(p.bands.length).fill(0);
+    targetLevel =
+      typeof p.level === "number" && Number.isFinite(p.level)
+        ? Math.min(1, Math.max(0, p.level))
+        : 0;
     silent = !!p.silent;
     lastEvent = performance.now();
     schedule();
-  }).catch(() => undefined);
+  })
+    .then((unlisten) => {
+      if (disposed) unlisten();
+      else unlistenAudio = unlisten;
+    })
+    .catch(() => undefined);
 
   void (async () => {
     rec = await loadRecord(id);
-    if (!rec) {
-      wrap.remove();
+    if (!rec || disposed) {
+      if (!rec) wrap.remove();
       return;
     }
     const saved = rec.data["mode"];
@@ -314,6 +327,13 @@ export function mountVisualizer(root: HTMLElement, id: string): () => void {
 
   return () => {
     disposed = true;
+    window.removeEventListener("resize", onResize);
+    document.removeEventListener("visibilitychange", onVisibility);
+    unlistenAudio?.();
+    if (rafId !== undefined) {
+      cancelAnimationFrame(rafId);
+      rafId = undefined;
+    }
     cleanup?.();
   };
 }

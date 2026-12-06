@@ -77,6 +77,7 @@ interface PluginStateMsg {
 /** Close this window itself when its plugin is disabled (no main-thread
  * round-trip needed, so it works even when backend window ops stall). */
 export function watchPluginEnabled(kind: string): void {
+  if (isOverlayMode()) return;
   listen<PluginStateMsg[]>("floaty-plugins-changed", (e) => {
     const p = e.payload.find((p) => p.id === kind);
     if (p && !p.enabled && !isOverlayMode()) {

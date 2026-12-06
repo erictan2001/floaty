@@ -99,14 +99,17 @@ export function onScreen(area: Area, x: number, y: number): boolean {
 }
 
 /**
- * The screen a floatie is on, by its x.
+ * The screen a floatie is on.
  *
- * X only, deliberately: this answers "which floor does a falling icon land on", and a body
- * that hangs over the top or bottom of a screen is still on that screen. A point *test*
- * (`onScreen`) is the other question — whether a window draws a place — and it needs both
- * axes.
+ * When `y` is given, prefers a screen whose full box `(x, y)` contains the point (for
+ * vertically stacked multi-monitor layouts), falling back to horizontal band `x` so a
+ * falling icon above/below a monitor edge still finds its screen's floor.
  */
-export function screenAt(screens: Area[], x: number): Area | undefined {
+export function screenAt(screens: Area[], x: number, y?: number): Area | undefined {
+  if (y !== undefined) {
+    const exact = screens.find((m) => onScreen(m, x, y));
+    if (exact) return exact;
+  }
   return screens.find((m) => x >= m.x && x < m.x + m.w);
 }
 

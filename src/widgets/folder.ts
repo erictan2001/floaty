@@ -354,7 +354,7 @@ export function mountFolder(root: HTMLElement, id: string): () => void {
           nx = at.x;
           ny = at.y;
         }
-        const index = items.indexOf(it);
+        const index = items.findIndex((x) => x.target === it.target);
         if (index >= 0) {
           const at = toRecords(nx, ny);
           invoke("floaty_ungroup", { folderId: id, index, x: at.x, y: at.y })
@@ -408,7 +408,10 @@ export function mountFolder(root: HTMLElement, id: string): () => void {
       input.className = "fname-edit";
       input.value = folderName();
       input.maxLength = 24;
+      let settled = false;
       const commit = (save: boolean) => {
+        if (settled) return;
+        settled = true;
         if (save && rec) {
           const newName = input.value.trim() || "Folder";
           const onDisk = typeof rec.data["path"] === "string" && rec.data["path"];

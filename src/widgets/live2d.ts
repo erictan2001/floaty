@@ -21,7 +21,9 @@ import {
   loadRecord,
   monitorArea,
   notifyDragging,
+  onPresenceChange,
   overlaySlots,
+  presenceIsQuiet,
   refreshSettings,
   removeSelf,
   saveRecord,
@@ -204,6 +206,8 @@ export function mountLive2D(root: HTMLElement, id: string): () => void {
   let idleTimer: number | undefined;
   let unlistenLive: (() => void) | undefined;
   let onVisibility: (() => void) | undefined;
+  let onResize: (() => void) | undefined;
+  let offPresence: (() => void) | undefined;
   let modelScale = 1;
   let boxW = BASE_W;
   let boxH = BASE_H;
@@ -303,14 +307,13 @@ export function mountLive2D(root: HTMLElement, id: string): () => void {
     const moved: Record<string, number> = {};
     try {
       if (s) {
-        const p = fitInside(await s.position(), { w, h }, mon);
-        const nx = p.x;
-        const ny = p.y;
-        if (nx !== p.x || ny !== p.y) {
+        const cur = await s.position();
+        const p = fitInside(cur, { w, h }, mon);
+        if (p.x !== cur.x || p.y !== cur.y) {
           // the same scale the old `setLogicalPos` used in window mode
-          s.place(nx, ny, { scale: factor });
-          moved["x"] = nx;
-          moved["y"] = ny;
+          s.place(p.x, p.y, { scale: factor });
+          moved["x"] = p.x;
+          moved["y"] = p.y;
         }
       }
     } catch {
@@ -557,10 +560,11 @@ export function mountLive2D(root: HTMLElement, id: string): () => void {
       } else {
         failedBox();
       }
-      window.addEventListener("resize", () => {
+      onResize = () => {
         boostActivity(1500);
         void applyZoom(modelScale);
-      });
+      };
+      window.addEventListener("resize", onResize);
 
       // Follow user mouse movement smoothly across the desktop
       let lastRelX = -99999;
@@ -635,15 +639,18 @@ export function mountLive2D(root: HTMLElement, id: string): () => void {
         void pollDesktopCursor();
       }, 120);
 
-      onVisibility = () => {
+      const syncTickerActivity = () => {
         if (!pixiApp) return;
-        if (document.hidden) {
+        if (document.hidden || presenceIsQuiet()) {
           pixiApp.stop();
         } else {
           wakeFor(2000);
         }
       };
+      onVisibility = syncTickerActivity;
       document.addEventListener("visibilitychange", onVisibility);
+      offPresence = onPresenceChange(syncTickerActivity);
+      syncTickerActivity();
 
       // Periodic natural motion change
       idleTimer = window.setInterval(() => {
@@ -681,7 +688,9 @@ export function mountLive2D(root: HTMLElement, id: string): () => void {
     if (!isOverlayMode()) void appWin.show().catch(() => undefined);
     cleanup = () => {
       window.removeEventListener("beforeunload", onBeforeUnload);
+      if (onResize) window.removeEventListener("resize", onResize);
       if (onVisibility) document.removeEventListener("visibilitychange", onVisibility);
+      offPresence?.();
       if (trackingTimer) window.clearInterval(trackingTimer);
       if (idleTimer) window.clearInterval(idleTimer);
       unlistenLive?.();

@@ -11,8 +11,12 @@ import {
 import { floatie } from "./floatie";
 import type { FloatyPlugin, PluginRecord } from "./plugin";
 
-export function mountNote(root: HTMLElement, id: string): void {
+export function mountNote(root: HTMLElement, id: string): () => void {
   watchPluginEnabled("note");
+  let disposed = false;
+  let flushSave: (() => void) | undefined;
+  let onBeforeUnload: (() => void) | undefined;
+
   const wrap = document.createElement("div");
   wrap.className = "bubble note";
   const area = document.createElement("textarea");
@@ -23,7 +27,7 @@ export function mountNote(root: HTMLElement, id: string): void {
 
   void (async () => {
     const rec = await loadRecord(id);
-    if (!rec) return;
+    if (!rec || disposed) return;
     wrap.prepend(makeBar("note", () => void removeSelf(rec)));
     // the bar is not a handle of its own any more: a press anywhere on the panel
     // drags, and the textarea below keeps its own behaviour
@@ -41,15 +45,33 @@ export function mountNote(root: HTMLElement, id: string): void {
         /* keep default size */
       }
     }
+    if (disposed) return;
     floatie(rec).resizeHandle(wrap);
     area.value = typeof rec.data["text"] === "string" ? (rec.data["text"] as string) : "";
-    const persist = debounce(() => {
+    let dirty = false;
+    const commitNow = () => {
+      if (!dirty) return;
+      dirty = false;
       rec.data["text"] = area.value;
       void saveRecord(rec);
-    }, 400);
-    area.addEventListener("input", persist);
+    };
+    const persist = debounce(commitNow, 400);
+    area.addEventListener("input", () => {
+      dirty = true;
+      persist();
+    });
+    area.addEventListener("blur", commitNow);
+    flushSave = commitNow;
+    onBeforeUnload = commitNow;
+    window.addEventListener("beforeunload", onBeforeUnload);
     floatie(rec).watch();
   })();
+
+  return () => {
+    disposed = true;
+    flushSave?.();
+    if (onBeforeUnload) window.removeEventListener("beforeunload", onBeforeUnload);
+  };
 }
 
 export const notePlugin: FloatyPlugin = {

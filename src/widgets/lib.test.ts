@@ -386,3 +386,20 @@ describe("isTopOverlayLabel", () => {
     expect(lib.isTopOverlayLabel("top-overlayish")).toBe(false);
   });
 });
+
+describe("overlay lifecycle listeners", () => {
+  it("skips registering per-widget plugin listeners in overlay mode", async () => {
+    const lib = await boot();
+    const before = listenMock.mock.calls.length;
+    lib.watchPluginEnabled("note");
+    expect(listenMock.mock.calls.length).toBe(before);
+  });
+
+  it("returns an unsubscribe disposer from onPresenceChange", async () => {
+    const lib = await boot();
+    const cb = vi.fn();
+    const off = lib.onPresenceChange(cb);
+    expect(typeof off).toBe("function");
+    off();
+  });
+});

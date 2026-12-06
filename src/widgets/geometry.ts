@@ -220,8 +220,11 @@ let presenceWatched = false;
 
 const presenceListeners = new Set<(quiet: boolean) => void>();
 
-export function onPresenceChange(cb: (quiet: boolean) => void): void {
+export function onPresenceChange(cb: (quiet: boolean) => void): () => void {
   presenceListeners.add(cb);
+  return () => {
+    presenceListeners.delete(cb);
+  };
 }
 
 export function presenceIsQuiet(): boolean {
@@ -277,8 +280,8 @@ function followMonitors(): void {
  * one comparison is the whole test — and on a single-monitor machine this is the
  * same rectangle `monitorArea()` returns.
  */
-export function monitorAt(x: number): MonitorArea {
-  const hit = screenAt(monitors, x);
+export function monitorAt(x: number, y?: number): MonitorArea {
+  const hit = screenAt(monitors, x, y);
   if (hit) return hit;
   const mine = area?.screen.logical;
   return mine ?? monitorAreaSync();

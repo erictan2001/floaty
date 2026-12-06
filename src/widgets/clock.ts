@@ -83,11 +83,16 @@ export function mountClock(root: HTMLElement, id: string): () => void {
   wrap.append(time, date, pomo);
   root.append(wrap);
 
-  // scale content to fit: shrinking the window zooms out instead of hiding widgets
+  // scale content to fit the slot/container rather than the full overlay viewport
   const fitClock = () => {
-    const z = Math.min(1, window.innerWidth / 250, window.innerHeight / 330);
+    const w = root.clientWidth || wrap.parentElement?.clientWidth || window.innerWidth;
+    const h = root.clientHeight || wrap.parentElement?.clientHeight || window.innerHeight;
+    const z = Math.min(1, w / 250, h / 330);
     wrap.style.setProperty("zoom", z > 0 ? String(z) : "1");
   };
+  const ro =
+    typeof ResizeObserver === "function" ? new ResizeObserver(() => fitClock()) : undefined;
+  ro?.observe(root);
   window.addEventListener("resize", fitClock);
   fitClock();
 
@@ -318,6 +323,7 @@ export function mountClock(root: HTMLElement, id: string): () => void {
 
   return () => {
     disposed = true;
+    ro?.disconnect();
     window.clearInterval(clockTimer);
     window.clearInterval(pomoTimer);
     window.removeEventListener("resize", fitClock);

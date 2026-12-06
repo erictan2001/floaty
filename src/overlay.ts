@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { emit, listen } from "@tauri-apps/api/event";
 import {
+  closeActivePinMenu,
   currentSettings,
   isTopLayer,
   beatNow,
@@ -12,6 +13,7 @@ import {
   onMyScreen,
   physicalToVirtual,
   overlaySlots,
+  presenceIsQuiet,
   registerOverlaySlot,
   scheduleHitRectsUpdate,
   syncHitRectsToRust,
@@ -743,7 +745,7 @@ function mountDesktop(root: HTMLElement): void {
           h,
           // the screen this widget is on, by its x: the same answer the backend's own
           // screen test gives, and the same one the physics lands it on
-          area: monitorAt(rec.x),
+          area: monitorAt(rec.x, rec.y),
           // what is already drawn here, as plain boxes — the policy takes its surroundings
           // as an argument rather than reaching into this page's registry
           others: [...overlaySlots.values()]
@@ -805,6 +807,7 @@ function mountDesktop(root: HTMLElement): void {
 
   listen<Array<{ id: string; enabled: boolean }>>("floaty-plugins-changed", (e) => {
     const changes = e.payload || [];
+    const enabledKinds = new Set<string>();
     for (const p of changes) {
       if (!p.enabled) {
         // remove all widgets of this kind
@@ -817,37 +820,39 @@ function mountDesktop(root: HTMLElement): void {
         }
         toRemove.forEach(unmountWidget);
       } else {
-        // re-mount widgets of this kind
-        void invoke<WidgetRecord[]>("floaty_list").then((list) => {
-          for (const rec of list) {
-            if (rec.kind === p.id) {
-              mountWidget(rec);
-            }
-          }
-          scheduleHitRectsUpdate();
-        });
+        enabledKinds.add(p.id);
       }
+    }
+    if (enabledKinds.size > 0) {
+      void invoke<WidgetRecord[]>("floaty_list").then((list) => {
+        for (const rec of list) {
+          if (enabledKinds.has(rec.kind)) {
+            mountWidget(rec);
+          }
+        }
+        scheduleHitRectsUpdate();
+      });
     }
   }).catch(() => undefined);
 
-  // MutationObserver to detect DOM changes (popups, folder expansion) and sync hit rects
+  // MutationObserver to detect slot additions/removals on canvas; positions, sizes, and
+  // popups schedule hit-rect updates explicitly so animations do not trigger attribute storms.
   const observer = new MutationObserver(() => {
     scheduleHitRectsUpdate();
   });
   observer.observe(canvas, {
     childList: true,
-    subtree: true,
-    attributes: true,
-    attributeFilter: ["style", "class"],
   });
 
   // When window loses focus or user clicks outside, dismiss any menus
   window.addEventListener("blur", () => {
+    let closed = closeActivePinMenu();
     const popups = document.querySelectorAll(".pin-menu, .model-menu");
     if (popups.length > 0) {
       popups.forEach((m) => m.remove());
-      scheduleHitRectsUpdate();
+      closed = true;
     }
+    if (closed) scheduleHitRectsUpdate();
   });
   // An orphaned gesture (focus lost mid-drag) must still end its drag state
   // and take the merge preview off the target tile: see `watchDragFocusLoss`.
@@ -858,7 +863,7 @@ function mountDesktop(root: HTMLElement): void {
   // otherwise persists until the next mount — as a desktop that swallows clicks.
   // The key dedup in `syncHitRectsToRust` makes the steady state free.
   window.setInterval(() => {
-    if (!isOverlayDragging()) syncHitRectsToRust();
+    if (!document.hidden && !presenceIsQuiet() && !isOverlayDragging()) syncHitRectsToRust();
   }, 2000);
   window.addEventListener("resize", () => scheduleHitRectsUpdate());
 
@@ -933,7 +938,7 @@ function mountDesktop(root: HTMLElement): void {
     if (mine.length === 0) return 0;
     await invoke("floaty_undo_checkpoint", {
       label: "tidy",
-      restore: mine.map((rec) => ({ id: rec.id, record: JSON.parse(JSON.stringify(rec)) })),
+      ids: mine.map((rec) => rec.id),
     }).catch(() => undefined);
     // Every record that reaches this screen, on either layer and of any kind, is in
     // the way: a note is as solid as an icon even though tidy does not move it. The

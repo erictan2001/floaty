@@ -724,3 +724,14 @@ describe("hasPlace", () => {
     expect(plan([fresh], { area: SCREEN_A, top: false }).moves).toHaveLength(1);
   });
 });
+
+describe("screenAt", () => {
+  it("resolves vertically stacked monitors when y is given while falling back to x band", () => {
+    const upper = { x: 0, y: 0, w: 1920, h: 1080 };
+    const lower = { x: 0, y: 1080, w: 1920, h: 1080 };
+    expect(screenAt([upper, lower], 200, 1200)).toEqual(lower);
+    expect(screenAt([upper, lower], 200, 200)).toEqual(upper);
+    // Point outside vertical bounds falls back to horizontal band
+    expect(screenAt([upper, lower], 200, -40)).toEqual(upper);
+  });
+});

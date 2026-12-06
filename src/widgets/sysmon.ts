@@ -6,7 +6,9 @@ import {
   currentSettings,
   isOverlayMode,
   loadRecord,
+  onPresenceChange,
   onSettings,
+  presenceIsQuiet,
   removeSelf,
   saveRecord,
   watchPluginEnabled,
@@ -180,6 +182,12 @@ export function mountSysmon(root: HTMLElement, id: string): () => void {
       const s = latest;
       const values: Record<Metric, number> = { cpu: s.cpu, gpu: s.gpu, ram: s.ram };
       for (const m of METRICS) {
+        if (m === "gpu" && s.gpu < 0) {
+          rows[m].val.textContent = "n/a";
+          rows[m].bar.style.width = "0%";
+          rows[m].bar.style.background = COLORS[m][1];
+          continue;
+        }
         const v = Math.max(0, Math.min(100, values[m]));
         rows[m].val.textContent =
           m === "ram"
@@ -191,7 +199,10 @@ export function mountSysmon(root: HTMLElement, id: string): () => void {
       }
       wrap.dataset.graph = graph;
       const p = peak[graph];
-      foot.textContent = `graph: ${graph}  peak ${p.toFixed(0)}%  ·  click to cycle`;
+      foot.textContent =
+        graph === "gpu" && s.gpu < 0
+          ? "graph: gpu (n/a)  ·  click to cycle"
+          : `graph: ${graph}  peak ${p.toFixed(0)}%  ·  click to cycle`;
     }
     draw();
   };
@@ -200,11 +211,12 @@ export function mountSysmon(root: HTMLElement, id: string): () => void {
     if (!payload) return;
     latest = payload;
     for (const m of METRICS) {
-      const v = Math.max(0, Math.min(100, payload[m]));
+      const raw = payload[m];
+      const v = m === "gpu" && raw < 0 ? 0 : Math.max(0, Math.min(100, raw));
       const arr = history[m];
       arr.push(v);
       while (arr.length > 60) arr.shift();
-      if (v > peak[m]) peak[m] = v;
+      if (!(m === "gpu" && raw < 0) && v > peak[m]) peak[m] = v;
     }
     paint();
   };
@@ -235,12 +247,18 @@ export function mountSysmon(root: HTMLElement, id: string): () => void {
   };
   window.addEventListener("resize", scheduleRedraw);
 
-  void listen<SysmonSample>("floaty-sysmon", (e) => onSample(e.payload)).catch(() => undefined);
+  let unlistenSysmon: (() => void) | undefined;
+  void listen<SysmonSample>("floaty-sysmon", (e) => onSample(e.payload))
+    .then((unlisten) => {
+      if (disposed) unlisten();
+      else unlistenSysmon = unlisten;
+    })
+    .catch(() => undefined);
 
   void (async () => {
     rec = await loadRecord(id);
-    if (!rec) {
-      wrap.remove();
+    if (!rec || disposed) {
+      if (!rec) wrap.remove();
       return;
     }
     const saved = rec.data["graph"];
@@ -261,7 +279,17 @@ export function mountSysmon(root: HTMLElement, id: string): () => void {
     };
     window.addEventListener("beforeunload", onBeforeUnload);
 
-    await invoke("floaty_sysmon_start", { intervalMs: interval() }).catch(() => undefined);
+    const syncSampling = () => {
+      if (presenceIsQuiet()) {
+        void invoke("floaty_sysmon_stop").catch(() => undefined);
+      } else {
+        void invoke("floaty_sysmon_start", { intervalMs: interval() }).catch(() => undefined);
+      }
+    };
+    const offPresence = onPresenceChange(syncSampling);
+    if (!presenceIsQuiet()) {
+      await invoke("floaty_sysmon_start", { intervalMs: interval() }).catch(() => undefined);
+    }
     // if no sample lands and the backend says it is not sampling, say so rather
     // than showing dashes forever (GPU performance counters can be unavailable)
     const probe = window.setTimeout(
@@ -284,6 +312,7 @@ export function mountSysmon(root: HTMLElement, id: string): () => void {
     cleanup = () => {
       window.removeEventListener("beforeunload", onBeforeUnload);
       window.clearTimeout(probe);
+      offPresence();
       offSettings();
       void invoke("floaty_sysmon_stop").catch(() => undefined);
     };
@@ -292,6 +321,9 @@ export function mountSysmon(root: HTMLElement, id: string): () => void {
 
   return () => {
     disposed = true;
+    window.removeEventListener("resize", scheduleRedraw);
+    window.clearTimeout(drawTimer);
+    unlistenSysmon?.();
     cleanup?.();
   };
 }

@@ -2,7 +2,15 @@ import { invoke } from "@tauri-apps/api/core";
 import { pathOf } from "./pluginManifest";
 import { appWin, isOverlayMode, WidgetRecord } from "./windowState";
 import { scheduleHitRectsUpdate } from "./slots";
-import { hasDesktopPath, removeSelf, saveRecord } from "./records";
+import { hasDesktopPath, removeSelf } from "./records";
+
+let activePinMenuCloser: (() => void) | null = null;
+
+export function closeActivePinMenu(): boolean {
+  if (!activePinMenuCloser) return false;
+  activePinMenuCloser();
+  return true;
+}
 
 export interface PinMenuApi {
   run: (label: string, fn: () => unknown) => void;
@@ -32,16 +40,31 @@ export function addPinMenu(
     if (t instanceof Element && t.closest("textarea, input")) return;
     e.preventDefault();
     e.stopPropagation();
+    closeActivePinMenu();
     document.querySelectorAll(".pin-menu").forEach((m) => m.remove());
     const rec = getRec();
     if (!rec) return;
     const menu = document.createElement("div");
     menu.className = "pin-menu";
 
+    let dismissListener: ((ev: PointerEvent) => void) | undefined;
+    let closeTimer: number | undefined;
     const closeMenu = (): void => {
+      if (closeTimer !== undefined) {
+        window.clearTimeout(closeTimer);
+        closeTimer = undefined;
+      }
+      if (dismissListener) {
+        window.removeEventListener("pointerdown", dismissListener, true);
+        dismissListener = undefined;
+      }
+      if (activePinMenuCloser === closeMenu) {
+        activePinMenuCloser = null;
+      }
       menu.remove();
       scheduleHitRectsUpdate();
     };
+    activePinMenuCloser = closeMenu;
     const note = (msg: string): void => {
       const line = document.createElement("div");
       line.className = "pin-note";
@@ -102,9 +125,21 @@ export function addPinMenu(
           closeMenu();
         });
       });
-      run("Copy path", async () => {
-        await navigator.clipboard.writeText(path);
-        note("path copied");
+      const copyRow = addRow("Copy path");
+      copyRow.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        void navigator.clipboard
+          .writeText(path)
+          .then(() => {
+            copyRow.textContent = "path copied";
+            closeTimer = window.setTimeout(closeMenu, 700);
+          })
+          .catch((err: unknown) => {
+            note("copy failed");
+            void invoke("floaty_log", {
+              msg: `[menu] Copy path failed: ${String(err)}`,
+            }).catch(() => undefined);
+          });
       });
       run("Properties", () => invoke("floaty_properties", { id: rec.id }));
       divider();
@@ -124,7 +159,6 @@ export function addPinMenu(
           msg: `[menu] pin on top ${rec.id} failed: ${String(err)}`,
         }).catch(() => undefined);
       });
-      void saveRecord(rec).catch(() => undefined);
       closeMenu();
     });
     const txt = document.createElement("span");
@@ -143,14 +177,13 @@ export function addPinMenu(
     document.body.append(menu);
     scheduleHitRectsUpdate();
     window.setTimeout(() => {
-      const dismiss = (ev: PointerEvent) => {
+      if (!menu.isConnected) return;
+      dismissListener = (ev: PointerEvent) => {
         if (!menu.contains(ev.target as Node)) {
-          menu.remove();
-          scheduleHitRectsUpdate();
-          window.removeEventListener("pointerdown", dismiss, true);
+          closeMenu();
         }
       };
-      window.addEventListener("pointerdown", dismiss, true);
+      window.addEventListener("pointerdown", dismissListener, true);
     }, 0);
   });
 }

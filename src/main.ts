@@ -1,5 +1,5 @@
 import "./style.css";
-import { loadPlugins, pluginApi, pluginFor, widgetApi } from "./widgets/plugin";
+import { loadPlugins, pluginApi, pluginFor } from "./widgets/plugin";
 import { adoptBlockedStyles } from "./widgets/style";
 import { startHeartbeat } from "./widgets/lib";
 

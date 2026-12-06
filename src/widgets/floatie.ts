@@ -455,22 +455,10 @@ export class Floatie {
             window.removeEventListener("floaty-cancel-drag", cancelHandler);
             cancelHandler = undefined;
           }
-          // One last placement, so a drop just past the edge still lands on the screen the
-          // pointer is on rather than on the last position the moves saw. The coordinates
-          // must come from the release, or from the last move — never from the press, which
-          // is what placed every floatie back where the drag began.
-          //
-          // It has to happen *before* the gesture ends. The backend re-homes a floatie the
-          // release left on no screen, and a placement arriving after the commit writes the
-          // off-screen position straight back on top of the repair: the log says "brought
-          // back" and the floatie is still gone. Placing first also puts this last position
-          // inside the gesture, so the one undo step holds it.
           if (state.active && !cancelled) {
             const at = pointerAt(up ?? { clientX: state.lastX, clientY: state.lastY });
             this.moveTo(at, up, state);
           }
-          // One step for the gesture, if it changed anything at all.
-          void invoke("floaty_gesture_end").catch(() => undefined);
           this.releaseCapture();
           const moved = state.active;
           if (!moved) this.drag = null;
@@ -481,8 +469,9 @@ export class Floatie {
             } catch {
               /* a module's own release work must not leave the drag open */
             } finally {
-              // The drag is over whatever the release did. Leaving this set would keep the
-              // overlay's click-through region cleared until the next drag.
+              // End the undo gesture AFTER commit() so the final resting coordinates belong to
+              // the same undo step rather than landing after the gesture closes.
+              void invoke("floaty_gesture_end").catch(() => undefined);
               this.drag = null;
               if (moved) {
                 notifyDragging(false);
@@ -577,10 +566,11 @@ export class Floatie {
           window.removeEventListener("pointermove", onMove);
           window.removeEventListener("pointerup", onUp);
           window.removeEventListener("pointercancel", onUp);
-          void invoke("floaty_gesture_end").catch(() => undefined);
           notifyDragging(false);
           this.size(el.offsetWidth, el.offsetHeight, scale);
-          void this.commit();
+          void this.commit().finally(() => {
+            void invoke("floaty_gesture_end").catch(() => undefined);
+          });
         };
         window.addEventListener("pointermove", onMove);
         window.addEventListener("pointerup", onUp);

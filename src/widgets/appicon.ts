@@ -523,7 +523,7 @@ export function mountLauncher(root: HTMLElement, id: string, kind: string = "app
         restitution: currentSettings().bounce,
         // The floor of the screen this icon is actually over: with two monitors of
         // different heights, the arrangement's bottom edge is off the shorter one.
-        bounds: monitorAt(x),
+        bounds: monitorAt(x, y),
         others,
         dt,
       });
