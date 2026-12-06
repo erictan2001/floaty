@@ -9,11 +9,25 @@ use tauri::{AppHandle, Emitter, Manager};
 // Presence: getting out of the way of a fullscreen app, and going quiet when idle.
 // ---------------------------------------------------------------------------------------
 
-/// The state as last applied, one entry per desktop-layer window. The watcher decides every
-/// couple of seconds; only a *change* does anything, so an already-quiet desktop is not
-/// re-flattened every poll — and a change on one screen does not touch the others.
-pub(crate) static PRESENCE: std::sync::Mutex<Option<Vec<(String, presence::State)>>> =
-    std::sync::Mutex::new(None);
+/// The state as last applied, keyed by desktop-layer window label in sorted order.
+/// `webview_windows()` iterates a `HashMap`, so storing a sorted `BTreeMap` prevents
+/// map iteration order differences from triggering spurious updates.
+pub(crate) static PRESENCE: std::sync::Mutex<
+    Option<std::collections::BTreeMap<String, presence::State>>,
+> = std::sync::Mutex::new(None);
+
+/// True when presence currently considers `label` hidden behind a fullscreen app.
+pub(crate) fn is_hidden(label: &str) -> bool {
+    PRESENCE
+        .lock()
+        .ok()
+        .and_then(|guard| {
+            guard
+                .as_ref()
+                .and_then(|map| map.get(label).map(|s| s.hidden))
+        })
+        .unwrap_or(false)
+}
 
 /// The rules in force, kept here so the watcher does not read the settings file 30 times
 /// a minute. Written at startup and whenever the settings are saved.
@@ -187,31 +201,39 @@ pub(crate) fn apply_presence(
     states: &[(String, presence::State)],
     summary: presence::State,
 ) {
+    let next: std::collections::BTreeMap<String, presence::State> =
+        states.iter().map(|(l, s)| (l.clone(), *s)).collect();
     let previous = PRESENCE
         .lock()
         .ok()
-        .and_then(|mut guard| guard.replace(states.to_vec()));
-    if previous.as_deref() == Some(states) {
-        return;
-    }
-    // Only the screens that changed are touched: a fullscreen app on one screen hides that
-    // screen's overlay and leaves the other screens' windows exactly as they were.
-    let changed: Vec<&(String, presence::State)> = states
+        .and_then(|mut guard| guard.replace(next.clone()));
+
+    // Check recreated-window visibility drift BEFORE bailing early: a recreated window keeps
+    // its label but starts visible, even when the logical presence decision did not change.
+    let changed: Vec<(&str, &presence::State)> = next
         .iter()
         .filter(|(label, state)| {
-            let before = previous
-                .as_ref()
-                .and_then(|prev| prev.iter().find(|(l, _)| l == label).map(|(_, s)| s));
-            if before != Some(state) {
+            let before = previous.as_ref().and_then(|prev| prev.get(label.as_str()));
+            if before != Some(*state) {
                 return true;
             }
-            // A recreated window keeps the label but starts visible; the cached
-            // decision would otherwise say "already hidden" forever.
             app.get_webview_window(label)
                 .and_then(|w| w.is_visible().ok())
                 .is_some_and(|visible| visible != !state.hidden)
         })
+        .map(|(l, s)| (l.as_str(), s))
         .collect();
+
+    let prev_summary = previous.as_ref().map(|prev| {
+        let vals: Vec<presence::State> = prev.values().copied().collect();
+        presence::summarise(&vals)
+    });
+    let quiet_changed = prev_summary.map(|p| p.quiet) != Some(summary.quiet);
+
+    if changed.is_empty() && !quiet_changed {
+        return;
+    }
+
     for (label, state) in changed {
         if let Some(window) = app.get_webview_window(label) {
             let visible = window.is_visible().unwrap_or(true);
@@ -226,7 +248,7 @@ pub(crate) fn apply_presence(
             // windows, and a page must not act on another screen's verdict. A broadcast
             // would let a hidden screen's visualizer start the audio again.
             let _ = app.emit_to(
-                tauri::EventTarget::webview_window(label.as_str()),
+                tauri::EventTarget::webview_window(label),
                 "floaty-presence",
                 serde_json::json!({
                     "hidden": state.hidden,
@@ -255,12 +277,9 @@ pub(crate) fn apply_presence(
             }
         }
     }
-    if summary.quiet {
-        // The loopback capture is the one thing that costs while nothing is happening;
-        // the visualizer asks for it again when the machine wakes up (it listens for
-        // the same event), so this is a pause rather than a switch that stays off. It
-        // stops only when *every* screen is quiet — one screen left is enough to want it.
-        audio::stop();
+    if quiet_changed {
+        // Pause/resume shared audio capture without corrupting widget refcounts.
+        audio::set_paused(summary.quiet);
     }
 }
 
@@ -272,7 +291,9 @@ pub(crate) fn start_presence_watch(app: AppHandle) {
         let observed = presence_observations(&app);
         let (states, summary) = presence_states(&app, &observed);
         apply_presence(&app, &states, summary);
-        std::thread::sleep(std::time::Duration::from_millis(2000));
+        if wait_or_shutdown(std::time::Duration::from_millis(2000)) {
+            break;
+        }
     });
 }
 

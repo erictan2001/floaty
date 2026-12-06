@@ -277,21 +277,31 @@ fn rollback_redo(applied: &[undo::DiskOp]) {
     }
 }
 
+static UNDO_OP_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
+    std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
+
 /// Undo the last change: the records, and the files they stand for.
 ///
-/// The files go first. If one of them cannot be put back — the Recycle Bin was
-/// emptied in the meantime — the records are left exactly as they are and the
-/// step stays on the stack, so restoring the file by hand in Explorer and
-/// pressing undo again still works.
+/// Serialized by `UNDO_OP_LOCK` so rapid repeated presses cannot race disk ops, and blocking
+/// disk I/O runs inside `spawn_blocking` off the Tokio worker threads. When a step fails
+/// preflight permanently (missing source, target collision, or missing Recycle Bin entry),
+/// it is dropped from the top rather than wedging the entire undo stack forever.
 #[tauri::command]
 pub(crate) async fn floaty_undo(app: AppHandle) -> Result<undo::UndoReport, String> {
+    let _op_guard = UNDO_OP_LOCK.lock().await;
+    tauri::async_runtime::spawn_blocking(move || floaty_undo_sync(&app))
+        .await
+        .map_err(|e| format!("undo task failed: {e}"))?
+}
+
+fn floaty_undo_sync(app: &AppHandle) -> Result<undo::UndoReport, String> {
     loop {
         let Some(step) = undo::pop() else {
             return Err("nothing left to undo".into());
         };
-        if !store::with(&app, |s| step_changes_anything(s, &step)) {
+        if !store::with(app, |s| step_changes_anything(s, &step)) {
             log_line(
-                &app,
+                app,
                 &format!("undo: '{}' would change nothing; skipped", step.label),
             );
             continue;
@@ -300,11 +310,16 @@ pub(crate) async fn floaty_undo(app: AppHandle) -> Result<undo::UndoReport, Stri
         // The state this undo is about to overwrite is the "after" of the action being
         // undone, and this is the only moment it exists: nothing recorded it when the action
         // ran. It becomes the step that redoes this one.
-        let forward = undo::inverse_of(&step, &live_record(&app));
+        let forward = undo::inverse_of(&step, &live_record(app));
 
         if let Err(err) = preflight(&step, false) {
-            log_line(&app, &format!("undo: '{}' FAILED: {err}", step.label));
-            undo::restore_top(step);
+            log_line(
+                app,
+                &format!(
+                    "undo: '{}' could not be applied ({err}) — dropped from stack",
+                    step.label
+                ),
+            );
             return Err(err);
         }
 
@@ -317,7 +332,7 @@ pub(crate) async fn floaty_undo(app: AppHandle) -> Result<undo::UndoReport, Stri
                     files.push(what);
                 }
                 Err(err) => {
-                    log_line(&app, &format!("undo: '{}' FAILED: {err}", step.label));
+                    log_line(app, &format!("undo: '{}' FAILED: {err}", step.label));
                     rollback_undo(&applied);
                     undo::restore_top(step);
                     return Err(err);
@@ -325,19 +340,19 @@ pub(crate) async fn floaty_undo(app: AppHandle) -> Result<undo::UndoReport, Stri
             }
         }
 
-        let (restored, removed, touched) = apply_step_records(&app, &step);
-        emit_step_changes(&app, &touched);
+        let (restored, removed, touched) = apply_step_records(app, &step);
+        emit_step_changes(app, &touched);
         // Undoing a scene apply can move a floatie back across overlay layers;
         // the same batch reconciliation the apply did is needed here.
-        sync_top_overlay(&app);
-        raise_top_layer(&app);
+        sync_top_overlay(app);
+        raise_top_layer(app);
         // Only after the work succeeded: a redo that could not finish leaves the future
         // unreachable rather than half-applied.
         undo::push_redo(forward);
 
         let remaining = undo::depth();
         log_line(
-            &app,
+            app,
             &format!(
                 "undo: '{}' — {restored} record(s) back, {removed} removed, {} file move(s){}; {remaining} left to undo",
                 step.label,
@@ -372,21 +387,22 @@ pub(crate) fn floaty_undo_state() -> undo::UndoState {
 }
 
 /// Redo the last undone change: the files and the records, forward.
-///
-/// The mirror of `floaty_undo`, sharing both of its pieces: `apply_disk` the other way
-/// round, and a step whose records are the state the action left behind — written by the
-/// undo, because that is the only moment it exists. A new action clears the future
-/// (`undo::push`), so a redo can never replay a step built on records that have since
-/// changed.
 #[tauri::command]
 pub(crate) async fn floaty_redo(app: AppHandle) -> Result<undo::UndoReport, String> {
+    let _op_guard = UNDO_OP_LOCK.lock().await;
+    tauri::async_runtime::spawn_blocking(move || floaty_redo_sync(&app))
+        .await
+        .map_err(|e| format!("redo task failed: {e}"))?
+}
+
+fn floaty_redo_sync(app: &AppHandle) -> Result<undo::UndoReport, String> {
     loop {
         let Some(step) = undo::pop_redo() else {
             return Err("nothing left to redo".into());
         };
-        if !store::with(&app, |s| step_changes_anything(s, &step)) {
+        if !store::with(app, |s| step_changes_anything(s, &step)) {
             log_line(
-                &app,
+                app,
                 &format!("redo: '{}' would change nothing; skipped", step.label),
             );
             continue;
@@ -394,11 +410,16 @@ pub(crate) async fn floaty_redo(app: AppHandle) -> Result<undo::UndoReport, Stri
 
         // What this redo overwrites is the "before" of the action, and it goes back on the
         // undo stack — the two keys trade the same step back and forth.
-        let back = undo::inverse_of(&step, &live_record(&app));
+        let back = undo::inverse_of(&step, &live_record(app));
 
         if let Err(err) = preflight(&step, true) {
-            log_line(&app, &format!("redo: '{}' FAILED: {err}", step.label));
-            undo::restore_redo_top(step);
+            log_line(
+                app,
+                &format!(
+                    "redo: '{}' could not be applied ({err}) — dropped from stack",
+                    step.label
+                ),
+            );
             return Err(err);
         }
 
@@ -413,7 +434,7 @@ pub(crate) async fn floaty_redo(app: AppHandle) -> Result<undo::UndoReport, Stri
                     files.push(what);
                 }
                 Err(err) => {
-                    log_line(&app, &format!("redo: '{}' FAILED: {err}", step.label));
+                    log_line(app, &format!("redo: '{}' FAILED: {err}", step.label));
                     rollback_redo(&applied);
                     undo::restore_redo_top(step);
                     return Err(err);
@@ -421,16 +442,16 @@ pub(crate) async fn floaty_redo(app: AppHandle) -> Result<undo::UndoReport, Stri
             }
         }
 
-        let (restored, removed, touched) = apply_step_records(&app, &step);
-        emit_step_changes(&app, &touched);
+        let (restored, removed, touched) = apply_step_records(app, &step);
+        emit_step_changes(app, &touched);
         // Redo of a scene apply is a scene apply again: reconcile the top layer.
-        sync_top_overlay(&app);
-        raise_top_layer(&app);
+        sync_top_overlay(app);
+        raise_top_layer(app);
         undo::push_from_redo(back);
 
         let remaining = undo::redo_depth();
         log_line(
-            &app,
+            app,
             &format!(
                 "redo: '{}' — {restored} record(s) back, {removed} removed, {} file move(s){}; {remaining} left to redo",
                 step.label,
@@ -452,16 +473,25 @@ pub(crate) async fn floaty_redo(app: AppHandle) -> Result<undo::UndoReport, Stri
     }
 }
 
-/// Let a page that is about to move widgets in bulk record a restore point —
-/// how "tidy the desktop" and a trail arrangement get an undo. The records come
-/// from the page because that is where the positions it is about to overwrite
-/// are already in hand.
+/// Snapshot the current store records for `ids` as an undo checkpoint (for bulk
+/// moves like "tidy"). Snapshot comes strictly from the backend store, never from IPC.
 #[tauri::command]
-pub(crate) fn floaty_undo_checkpoint(
-    label: String,
-    restore: Vec<undo::Restore>,
-    app: AppHandle,
-) -> usize {
+pub(crate) fn floaty_undo_checkpoint(label: String, ids: Vec<String>, app: AppHandle) -> usize {
+    let restore: Vec<undo::Restore> = store::with(&app, |s| {
+        ids.iter()
+            .filter_map(|id| {
+                s.get(id).and_then(|rec| {
+                    serde_json::to_value(rec).ok().map(|val| undo::Restore {
+                        id: id.clone(),
+                        record: Some(val),
+                    })
+                })
+            })
+            .collect()
+    });
+    if restore.is_empty() {
+        return undo::depth();
+    }
     let depth = undo::push(&label, restore);
     log_line(
         &app,
@@ -478,4 +508,5 @@ pub(crate) fn floaty_remove(id: String, app: AppHandle) {
         s.remove(&id);
     });
     close_widget_async(&app, &id);
+    sync_top_overlay(&app);
 }

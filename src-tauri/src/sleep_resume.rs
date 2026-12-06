@@ -20,12 +20,74 @@ pub(crate) const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
 pub(crate) const PBT_APMRESUMECRITICAL: usize = 0x0006;
 pub(crate) const PBT_POWERSETTINGCHANGE: usize = 0x8013;
 
+#[cfg(windows)]
 use windows::Win32::Foundation::HANDLE;
+#[cfg(windows)]
 use windows::Win32::System::Power::{RegisterPowerSettingNotification, POWERBROADCAST_SETTING};
+#[cfg(windows)]
 use windows::Win32::System::SystemServices::GUID_CONSOLE_DISPLAY_STATE;
+#[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::{
     DEVICE_NOTIFY_CALLBACK, DEVICE_NOTIFY_WINDOW_HANDLE,
 };
+
+/// Shutdown coordination so background watcher/writer loops wake and exit promptly.
+static SHUTDOWN_STATE: (std::sync::Mutex<bool>, std::sync::Condvar) =
+    (std::sync::Mutex::new(false), std::sync::Condvar::new());
+
+/// True once the initial desktop overlays have been created at startup.
+pub(crate) static OVERLAYS_READY: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn signal_shutdown() {
+    let (lock, cv) = &SHUTDOWN_STATE;
+    if let Ok(mut stopped) = lock.lock() {
+        *stopped = true;
+        cv.notify_all();
+    }
+}
+
+/// Sleep for up to `dur`, returning `true` immediately if shutdown has been signalled.
+pub(crate) fn wait_or_shutdown(dur: std::time::Duration) -> bool {
+    let (lock, cv) = &SHUTDOWN_STATE;
+    let Ok(stopped) = lock.lock() else {
+        return true;
+    };
+    if *stopped {
+        return true;
+    }
+    let (stopped, _) = match cv.wait_timeout(stopped, dur) {
+        Ok(res) => res,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    *stopped
+}
+
+pub(crate) fn spawn_overlays_on_main(app: &AppHandle) -> Result<(), String> {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let handle = app.clone();
+    app.run_on_main_thread(move || {
+        let res = spawn_overlay_windows(&handle)
+            .map(|_| ())
+            .map_err(|e| e.to_string());
+        let _ = tx.send(res);
+    })
+    .map_err(|e| format!("main thread dispatch failed: {e}"))?;
+    rx.recv()
+        .map_err(|_| "main thread overlay spawn cancelled".to_string())?
+}
+
+pub(crate) fn sync_top_overlay_on_main(app: &AppHandle) -> Result<(), String> {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let handle = app.clone();
+    app.run_on_main_thread(move || {
+        sync_top_overlay(&handle);
+        let _ = tx.send(());
+    })
+    .map_err(|e| format!("main thread dispatch failed: {e}"))?;
+    rx.recv()
+        .map_err(|_| "main thread top-overlay sync cancelled".to_string())
+}
 
 /// Windows delivers power-setting changes through a pool thread when registered
 /// in callback mode, which is the whole point: the callback still lands while the
@@ -38,6 +100,7 @@ pub(crate) static DISPLAY_STATE: std::sync::atomic::AtomicU64 =
 pub(crate) static DISPLAY_ON_MS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
+#[cfg(windows)]
 #[repr(C)]
 pub(crate) struct DeviceNotifySubscribeParameters {
     pub(crate) callback: Option<
@@ -50,6 +113,70 @@ pub(crate) struct DeviceNotifySubscribeParameters {
     pub(crate) context: *const core::ffi::c_void,
 }
 
+#[cfg(windows)]
+#[derive(Debug)]
+enum DisplayPowerMsg {
+    DisplayState { state: u64, previous: u64 },
+    OtherSetting { guid: String, val: u8 },
+}
+
+#[cfg(windows)]
+fn display_power_tx() -> &'static std::sync::mpsc::Sender<DisplayPowerMsg> {
+    static TX: std::sync::OnceLock<std::sync::mpsc::Sender<DisplayPowerMsg>> =
+        std::sync::OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<DisplayPowerMsg>();
+        std::thread::spawn(move || {
+            while let Ok(msg) = rx.recv() {
+                if wait_or_shutdown(std::time::Duration::ZERO) {
+                    break;
+                }
+                match msg {
+                    DisplayPowerMsg::OtherSetting { guid, val } => {
+                        if let Some(app) = shared_app() {
+                            log_line(
+                                &app,
+                                &format!("power: other setting changed ({guid} = {val})"),
+                            );
+                        }
+                    }
+                    DisplayPowerMsg::DisplayState { state, previous } => {
+                        if previous != state {
+                            if let Some(app) = shared_app() {
+                                let _ = app.emit(
+                                    "floaty-display-changed",
+                                    serde_json::json!({
+                                        "display": if state == 1 { "on" } else { "off" }
+                                    }),
+                                );
+                                log_line(
+                                    &app,
+                                    &format!(
+                                        "power: display {} (was {})",
+                                        if state == 1 { "on" } else { "off" },
+                                        if previous == 1 {
+                                            "on"
+                                        } else if previous == 0 {
+                                            "off"
+                                        } else {
+                                            "unknown"
+                                        }
+                                    ),
+                                );
+                            }
+                        }
+                        if state == 1 {
+                            recover_windows("display back on (power callback)");
+                        }
+                    }
+                }
+            }
+        });
+        tx
+    })
+}
+
+#[cfg(windows)]
 unsafe extern "system" fn display_setting_changed(
     _context: *const core::ffi::c_void,
     kind: u32,
@@ -57,51 +184,20 @@ unsafe extern "system" fn display_setting_changed(
 ) -> u32 {
     if kind as usize == PBT_POWERSETTINGCHANGE && !setting.is_null() {
         let s = &*(setting as *const POWERBROADCAST_SETTING);
+        let tx = display_power_tx();
         if s.PowerSetting != GUID_CONSOLE_DISPLAY_STATE && s.DataLength >= 1 {
-            if let Some(app) = shared_app() {
-                log_line(
-                    &app,
-                    &format!(
-                        "power: other setting changed ({:?} = {})",
-                        s.PowerSetting, s.Data[0]
-                    ),
-                );
-            }
+            let _ = tx.send(DisplayPowerMsg::OtherSetting {
+                guid: format!("{:?}", s.PowerSetting),
+                val: s.Data[0],
+            });
         }
         if s.PowerSetting == GUID_CONSOLE_DISPLAY_STATE && s.DataLength >= 1 {
             let state = s.Data[0] as u64;
             let previous = DISPLAY_STATE.swap(state, std::sync::atomic::Ordering::SeqCst);
-            if previous != state {
-                if let Some(app) = shared_app() {
-                    // A real signal for widgets and plugins: a clock that redraws, a
-                    // poll that costs a powershell, a widget that animates — all have a
-                    // reason to stop while nobody is looking at the screen.
-                    let _ = app.emit(
-                        "floaty-display-changed",
-                        serde_json::json!({ "display": if state == 1 { "on" } else { "off" } }),
-                    );
-                    log_line(
-                        &app,
-                        &format!(
-                            "power: display {} (was {})",
-                            if state == 1 { "on" } else { "off" },
-                            if previous == 1 {
-                                "on"
-                            } else if previous == 0 {
-                                "off"
-                            } else {
-                                "unknown"
-                            }
-                        ),
-                    );
-                }
-            }
             if state == 1 {
                 DISPLAY_ON_MS.store(elapsed_ms(), std::sync::atomic::Ordering::SeqCst);
-                // Recover here, on this pool thread, instead of waiting for a
-                // window message that a blocked main thread cannot process.
-                recover_windows("display back on (power callback)");
             }
+            let _ = tx.send(DisplayPowerMsg::DisplayState { state, previous });
         }
     }
     0
@@ -109,11 +205,13 @@ unsafe extern "system" fn display_setting_changed(
 
 /// Register the display-state notification without binding it to a window, so no
 /// window rebuild can make the app deaf to a wake-up.
+#[cfg(windows)]
 pub fn watch_display_by_callback(app: &AppHandle) {
     static REGISTERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if REGISTERED.swap(true, std::sync::atomic::Ordering::SeqCst) {
         return;
     }
+    let _ = display_power_tx();
     let params = Box::leak(Box::new(DeviceNotifySubscribeParameters {
         callback: Some(display_setting_changed),
         context: std::ptr::null(),
@@ -138,15 +236,21 @@ pub fn watch_display_by_callback(app: &AppHandle) {
     }
 }
 
+#[cfg(not(windows))]
+pub fn watch_display_by_callback(_app: &AppHandle) {}
+
 /// Does the pumping thread still answer? A window that stops answering for
 /// seconds is what Windows paints as "(Not Responding)", and this records how long
 /// it lasted. One no-op message every 2s.
+#[cfg(windows)]
 pub(crate) fn start_pump_watchdog() {
     std::thread::spawn(|| {
         use std::sync::atomic::{AtomicU64, Ordering};
         static SLOW_SINCE: AtomicU64 = AtomicU64::new(0);
         loop {
-            std::thread::sleep(std::time::Duration::from_secs(2));
+            if wait_or_shutdown(std::time::Duration::from_secs(2)) {
+                break;
+            }
             let Some(app) = shared_app() else { continue };
             let Some(w) = app.get_webview_window("desktop-overlay") else {
                 continue;
@@ -194,6 +298,9 @@ pub(crate) fn start_pump_watchdog() {
     });
 }
 
+#[cfg(not(windows))]
+pub(crate) fn start_pump_watchdog() {}
+
 pub(crate) static SHARED_APP: std::sync::OnceLock<AppHandle> = std::sync::OnceLock::new();
 pub(crate) static RESUME_CLOCK: std::sync::OnceLock<std::time::Instant> =
     std::sync::OnceLock::new();
@@ -240,7 +347,9 @@ pub(crate) fn raise_top_layer(_app: &AppHandle) {}
 pub(crate) fn start_top_layer_watchdog() {
     const INTERVAL_MS: u64 = 500;
     std::thread::spawn(move || loop {
-        std::thread::sleep(std::time::Duration::from_millis(INTERVAL_MS));
+        if wait_or_shutdown(std::time::Duration::from_millis(INTERVAL_MS)) {
+            break;
+        }
         let Some(app) = shared_app() else { continue };
         raise_top_layer(&app);
     });
@@ -249,6 +358,7 @@ pub(crate) fn start_top_layer_watchdog() {
 /// Hands the display-state notification to the first window that asks: Modern
 /// Standby never sends a resume message, only this setting change, so without it
 /// nothing knows the screen came back.
+#[cfg(windows)]
 pub fn watch_display_state(hwnd: isize) {
     use std::sync::atomic::{AtomicIsize, Ordering};
     use windows::Win32::Foundation::HWND;
@@ -274,6 +384,9 @@ pub fn watch_display_state(hwnd: isize) {
     WATCHED.store(hwnd, Ordering::SeqCst);
 }
 
+#[cfg(not(windows))]
+pub fn watch_display_state(_hwnd: isize) {}
+
 /// What to put back after the machine goes down and comes back.
 ///
 /// Windows tells a window about a wake-up in two different ways: a classic sleep
@@ -290,6 +403,9 @@ pub fn watch_display_state(hwnd: isize) {
 /// window receives these messages, hence the debounce.
 pub(crate) fn recover_windows(reason: &str) {
     use std::sync::atomic::Ordering;
+    if !OVERLAYS_READY.load(Ordering::SeqCst) {
+        return;
+    }
     let now_ms = elapsed_ms();
     let last = LAST_RESUME_MS.load(Ordering::SeqCst);
     if now_ms.saturating_sub(last) < 15_000 {
@@ -343,6 +459,9 @@ pub(crate) fn recover_windows(reason: &str) {
 
     let mut suspects: Vec<String> = Vec::new();
     for (label, w) in &windows {
+        if presence_rules::is_hidden(label) {
+            continue;
+        }
         if let Ok(hwnd) = w.hwnd() {
             if is_top_overlay_label(label) {
                 desktop_pin::apply_overlay_desktop_pin(label, hwnd.0 as isize, false);
@@ -621,7 +740,10 @@ pub(crate) fn floaty_heartbeat(label: String, visibility: Option<String>, app: A
     // is the "widgets are stuck" state. Nudge the window so it re-checks; if it
     // still insists half a minute later, rebuild the page. Checked on every beat,
     // not just the first one.
-    if visibility == "hidden" && DISPLAY_STATE.load(std::sync::atomic::Ordering::SeqCst) == 1 {
+    if visibility == "hidden"
+        && DISPLAY_STATE.load(std::sync::atomic::Ordering::SeqCst) == 1
+        && !presence_rules::is_hidden(&label)
+    {
         // Only act when the counter actually advances: every hidden beat inside
         // the same 30s window used to re-run the repair and re-log it.
         let (attempts, acted) = match heartbeat_repairs().lock() {
@@ -706,10 +828,9 @@ pub(crate) fn recreate_window(app: &AppHandle, label: &str) {
             let again = if is_top_overlay_label(label) {
                 // only if something is still pinned: nothing pinned means the
                 // layer is meant to be gone
-                sync_top_overlay(app);
-                Ok(())
+                sync_top_overlay_on_main(app)
             } else {
-                spawn_overlay_windows(app).map(|_| ())
+                spawn_overlays_on_main(app)
             };
             match again {
                 Ok(()) => {

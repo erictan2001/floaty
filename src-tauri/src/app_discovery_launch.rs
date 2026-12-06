@@ -75,8 +75,8 @@ pub(crate) fn scan_apps_blocking() -> Vec<DiscoveredApp> {
     if let Ok(v) = std::env::var("PROGRAMDATA") {
         dirs.push(format!("{v}\\Microsoft\\Windows\\Start Menu\\Programs"));
     }
-    if let Ok(v) = std::env::var("USERPROFILE") {
-        dirs.push(format!("{v}\\Desktop"));
+    if let Some(desktop) = crate::windows_desktop_dir() {
+        dirs.push(desktop.to_string_lossy().to_string());
     }
     dirs.push("C:\\Users\\Public\\Desktop".to_string());
     let mut out: Vec<DiscoveredApp> = vec![];
@@ -539,6 +539,8 @@ function Get-ImageFileB64($filePath) {
     if (-not (Test-Path -LiteralPath $filePath -PathType Leaf)) { return $null }
     $src = $null; $bmp = $null; $scaled = $null; $out = $null
     try {
+        $info = Get-Item -LiteralPath $filePath -ErrorAction Stop
+        if ($info.Length -gt 20971520) { return $null }
         # Through memory, not the path: a file being written underneath us then fails the
         # decode cleanly instead of throwing a sharing violation.
         $bytes = [System.IO.File]::ReadAllBytes($filePath)
@@ -684,7 +686,7 @@ function Get-IconB64($filePath) {
                 $specs = New-Object System.Collections.ArrayList
                 $defIcon = (Get-ItemProperty -LiteralPath ('Registry::HKEY_CLASSES_ROOT\' + $cand + '\DefaultIcon') -ErrorAction SilentlyContinue).'(default)'
                 if (-not [string]::IsNullOrEmpty($defIcon) -and $defIcon -notmatch '^@\{') { [void]$specs.Add($defIcon) }
-                if ($cand -match '^Applications\(.+\.exe)$') { [void]$specs.Add($matches[1]) }
+                if ($cand -match '^Applications\\(.+\.exe)$') { [void]$specs.Add($matches[1]) }
                 elseif ($cand -match '\.exe$') { [void]$specs.Add($cand) }
                 foreach ($spec in $specs) {
                     $parts = $spec -split ','
@@ -772,25 +774,34 @@ $writer.Flush()
             .creation_flags(NO_WINDOW)
             .spawn()
         {
-            if let Some(mut stdin) = child.stdin.take() {
-                for p in &still_needed {
-                    let _ = writeln!(stdin, "{}", p);
-                }
-            }
-            if let Ok(output) = child.wait_with_output() {
-                if output.status.success() {
-                    let raw = String::from_utf8_lossy(&output.stdout);
-                    for line in raw.lines() {
-                        let trimmed = line.trim();
-                        if let Some((p, b64)) = trimmed.split_once('|') {
-                            let val = if b64 == "none" {
-                                "none".to_string()
-                            } else {
-                                icons::store_b64_or_inline(b64)
-                            };
-                            results.insert(p.to_string(), val.clone());
-                            cache_icon(p, &val);
+            let stdin_handle = child.stdin.take();
+            let raw = std::thread::scope(|scope| {
+                if let Some(mut stdin) = stdin_handle {
+                    let paths_ref = &still_needed;
+                    scope.spawn(move || {
+                        for p in paths_ref {
+                            let _ = writeln!(stdin, "{}", p);
                         }
+                        // `stdin` drops here so EOF reaches PowerShell cleanly while stdout is drained.
+                    });
+                }
+                child.wait_with_output().ok().and_then(|out| {
+                    out.status
+                        .success()
+                        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+                })
+            });
+            if let Some(raw) = raw {
+                for line in raw.lines() {
+                    let trimmed = line.trim();
+                    if let Some((p, b64)) = trimmed.split_once('|') {
+                        let val = if b64 == "none" {
+                            "none".to_string()
+                        } else {
+                            icons::store_b64_or_inline(b64)
+                        };
+                        results.insert(p.to_string(), val.clone());
+                        cache_icon(p, &val);
                     }
                 }
             }

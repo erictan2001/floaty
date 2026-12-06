@@ -137,27 +137,62 @@ pub(crate) fn is_lnk_path(p: &std::path::Path) -> bool {
         .unwrap_or(false)
 }
 
-/// Write a Windows shortcut with the shell's own COM interface — the only
-/// supported way to author a .lnk; hand-rolled byte layouts come back broken.
+/// Write a Windows shortcut natively via Win32 COM (`IShellLinkW` + `IPersistFile`)
+/// so arbitrary Unicode / smart-quote filenames work without spawning a shell.
 pub(crate) fn create_lnk(lnk: &std::path::Path, target: &std::path::Path) -> Result<(), String> {
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        const NO_WINDOW: u32 = 0x08000000;
-        // single-quoted PowerShell literals; an inner quote doubles
-        let q = |s: String| s.replace('\'', "''");
-        let script = format!(
-            "$sh = New-Object -ComObject WScript.Shell; $sc = $sh.CreateShortcut('{}'); $sc.TargetPath = '{}'; $sc.Save()",
-            q(lnk.to_string_lossy().to_string()),
-            q(target.to_string_lossy().to_string()),
-        );
-        let out = std::process::Command::new("powershell")
-            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-            .creation_flags(NO_WINDOW)
-            .output()
-            .map_err(|e| e.to_string())?;
-        if !out.status.success() {
-            return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+        use std::os::windows::ffi::OsStrExt;
+        use windows::core::{Interface, PCWSTR};
+        use windows::Win32::Foundation::{RPC_E_CHANGED_MODE, S_FALSE, S_OK};
+        use windows::Win32::System::Com::{
+            CoCreateInstance, CoInitializeEx, CoUninitialize, IPersistFile, CLSCTX_INPROC_SERVER,
+            COINIT_APARTMENTTHREADED,
+        };
+        use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+
+        struct ComGuard(bool);
+        impl Drop for ComGuard {
+            fn drop(&mut self) {
+                if self.0 {
+                    unsafe { CoUninitialize() };
+                }
+            }
+        }
+
+        unsafe {
+            let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let should_uninit = if hr == S_OK || hr == S_FALSE {
+                true
+            } else if hr == RPC_E_CHANGED_MODE {
+                false
+            } else {
+                hr.ok().map_err(|e| format!("COM init failed: {e}"))?;
+                false
+            };
+            let _com = ComGuard(should_uninit);
+
+            let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)
+                .map_err(|e| format!("IShellLinkW create failed: {e}"))?;
+            let target_w: Vec<u16> = target
+                .as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            link.SetPath(PCWSTR(target_w.as_ptr()))
+                .map_err(|e| format!("IShellLinkW SetPath failed: {e}"))?;
+
+            let persist: IPersistFile = link
+                .cast()
+                .map_err(|e| format!("IPersistFile query failed: {e}"))?;
+            let lnk_w: Vec<u16> = lnk
+                .as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            persist
+                .Save(PCWSTR(lnk_w.as_ptr()), true)
+                .map_err(|e| format!("IPersistFile Save failed: {e}"))?;
         }
         if !lnk.exists() {
             return Err("the shortcut was not created".into());
@@ -215,7 +250,8 @@ pub(crate) fn place_item_in_dir(
     } else {
         std::ffi::OsString::from(shortcut_file_name(&item.name))
     };
-    let dest = placement::free_name(dest_dir, &file_name);
+    let dest = placement::free_name(dest_dir, &file_name)
+        .map_err(|e| format!("shortcut for {} FAILED: {e}", src.display()))?;
     let made: Result<(), String> = if is_lnk_path(&src) {
         fs::copy(&src, &dest).map(|_| ()).map_err(|e| e.to_string())
     } else {
@@ -257,7 +293,8 @@ pub(crate) fn shortcut_into_root(
     } else {
         std::ffi::OsString::from(shortcut_file_name(name))
     };
-    let dest = placement::free_name(root, &file_name);
+    let dest = placement::free_name(root, &file_name)
+        .map_err(|e| format!("app shortcut for {} FAILED: {e}", src.display()))?;
     let made: Result<(), String> = if is_lnk_path(src) {
         fs::copy(src, &dest).map(|_| ()).map_err(|e| e.to_string())
     } else {
@@ -499,10 +536,9 @@ pub(crate) fn floaty_dropped_inner(
         // Nothing is dropped where no window draws it: the band between two screens at
         // different scales belongs to none of them, so the floatie comes back first and
         // the drop is judged where it actually is.
-        if on_screen(px, py).is_none() {
+        let (px, py) = if on_screen(px, py).is_none() {
             rehome_stranded(&app, "drop");
-            let (x, y) = store::with(&app, |s| s.get(&id).map(|rec| (rec.x, rec.y)))?;
-            (x, y)
+            store::with(&app, |s| s.get(&id).map(|rec| (rec.x, rec.y)))?
         } else {
             (px, py)
         };
@@ -604,55 +640,50 @@ pub(crate) fn floaty_dropped_inner(
     let root = files_root_dir(&app);
 
     if target_kind == "folder" {
-        store::with(&app, |s| {
-            s.edit(&target_id, |rec| {
-                let folder_path = rec
-                    .data
+        let folder_path = store::with(&app, |s| {
+            s.get(&target_id).and_then(|rec| {
+                rec.data
                     .get("path")
                     .and_then(|v| v.as_str())
-                    .map(|s| s.to_string());
-
-                // A folder backed by a directory on disk takes the item into that
-                // directory: the file itself when the root owns it, a shortcut file
-                // for anything from outside (an app in Program Files, say — moving
-                // that one would take the program out of its install directory).
-                if let Some(ref fpath) = folder_path {
-                    let dest_dir = std::path::Path::new(fpath);
-                    if dest_dir.is_dir() {
-                        let moved_from = dragged.target.clone();
-                        // bound to a local first: the borrow of `dragged` must end
-                        // before it is rebound
-                        let placed = match place_item_in_dir(dest_dir, &dragged, root.as_deref()) {
-                            Ok((item, log)) => {
-                                log_line(&app, &log);
-                                Some(item)
-                            }
-                            Err(log) => {
-                                log_line(&app, &log);
-                                None
-                            }
-                        };
-                        if let Some(placed) = placed {
-                            dragged = placed;
-                            // Either the file moved into the folder (undo moves it
-                            // back) or a shortcut was written into it because the
-                            // original lives outside the root (undo takes the new
-                            // file away and leaves the original where it is). Which
-                            // one happened is a question about the disk, not a guess.
-                            if !std::path::Path::new(&moved_from).exists() {
-                                undo::add_disk(undo::DiskOp::moved(&moved_from, &dragged.target));
-                            } else if dragged.target != moved_from {
-                                undo::add_disk(undo::DiskOp::discard(&dragged.target));
-                            }
-                        }
+                    .map(|p| p.to_string())
+            })
+        });
+        // Run disk file moves, shortcut COM calls, and icon extraction outside the store lock
+        // so other desktop reads/writes are never blocked behind Explorer/disk I/O.
+        if let Some(ref fpath) = folder_path {
+            let dest_dir = std::path::Path::new(fpath);
+            if dest_dir.is_dir() {
+                let moved_from = dragged.target.clone();
+                let placed = match place_item_in_dir(dest_dir, &dragged, root.as_deref()) {
+                    Ok((item, log)) => {
+                        log_line(&app, &log);
+                        Some(item)
+                    }
+                    Err(log) => {
+                        log_line(&app, &log);
+                        None
+                    }
+                };
+                if let Some(placed) = placed {
+                    dragged = placed;
+                    if !std::path::Path::new(&moved_from).exists() {
+                        undo::add_disk(undo::DiskOp::moved(&moved_from, &dragged.target));
+                    } else if dragged.target != moved_from {
+                        undo::add_disk(undo::DiskOp::discard(&dragged.target));
                     }
                 }
-
+            }
+        }
+        if dragged.icon.is_empty() && !dragged.is_dir {
+            dragged.icon = resolve_icon_url(&dragged.target).unwrap_or_default();
+        }
+        store::with(&app, |s| {
+            s.edit(&target_id, |rec| {
                 let mut items = folder_items(rec);
-                if !items.iter().any(|it| it.target == dragged.target) {
-                    if dragged.icon.is_empty() && !dragged.is_dir {
-                        dragged.icon = resolve_icon_url(&dragged.target).unwrap_or_default();
-                    }
+                if !items
+                    .iter()
+                    .any(|it| it.target.eq_ignore_ascii_case(&dragged.target))
+                {
                     items.push(dragged);
                     set_folder_items(rec, &items);
                 }
@@ -922,35 +953,36 @@ pub(crate) fn floaty_rename_folder_dir(
     new_name: String,
     app: AppHandle,
 ) -> Result<(), String> {
-    let renamed = store::with(&app, |s| -> Result<Option<_>, String> {
-        // Read-only until the directory rename actually happens, so an early
-        // return leaves the store as untouched as it found it.
+    let old_p = store::with(&app, |s| -> Result<Option<String>, String> {
         let rec = s.get(&folder_id).ok_or("folder not found")?;
-        let path = rec
+        Ok(rec
             .data
             .get("path")
             .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
-        let Some(old_p) = path else {
-            return Ok(None);
-        };
-        let p = std::path::PathBuf::from(&old_p);
-        if !p.exists() {
-            return Ok(None);
-        }
-        // The folder's directory is renamed by the same rule as anything else on disk: the
-        // name is checked the way Explorer checks it, a name that is taken is refused rather
-        // than written over, and a rename that only changes the case is still a rename. This
-        // used to build its destination by hand and call `std::fs::rename`, so a name the
-        // window refused was accepted here.
-        let dest = placement::rename_in_place(&p, &new_name)?;
-        if dest == p {
-            return Ok(None);
-        }
-        let new_p_str = dest.to_string_lossy().to_string();
-        // A rescan starts every item with no icon; the items are the
-        // same files under a new parent, so keep them by name (a
-        // rename used to blank every icon in the folder).
+            .map(|p| p.to_string()))
+    })?;
+    let Some(old_p) = old_p else {
+        return Ok(());
+    };
+    if !is_desktop_item(&app, &old_p) {
+        return Err("only desktop folders can be renamed on disk".into());
+    }
+    let p = std::path::PathBuf::from(&old_p);
+    if !p.exists() {
+        return Ok(());
+    }
+    checkpoint(&app, "rename", &[&folder_id]);
+    let dest = placement::rename_in_place(&p, &new_name)?;
+    if dest == p {
+        return Ok(());
+    }
+    let new_p_str = dest.to_string_lossy().to_string();
+    undo::add_disk(undo::DiskOp::moved(&old_p, &new_p_str));
+    let rescanned = try_scan_folder_items(&dest);
+    if let Err(ref e) = rescanned {
+        log_line(&app, &format!("rename: folder not rescanned: {e}"));
+    }
+    store::with(&app, |s| {
         s.edit(&folder_id, |rec| {
             if let Some(obj) = rec.data.as_object_mut() {
                 obj.insert(
@@ -963,20 +995,13 @@ pub(crate) fn floaty_rename_folder_dir(
                 );
             }
             let old_items = folder_items(rec);
-            let Some(mut items) = try_scan_folder_items(&dest)
-                .map_err(|e| log_line(&app, &format!("rename: folder not rescanned: {e}")))
-                .ok()
-            else {
-                return;
-            };
-            carry_icons_by_name(&old_items, &mut items);
-            set_folder_items(rec, &items);
+            if let Ok(mut items) = rescanned {
+                carry_icons_by_name(&old_items, &mut items);
+                set_folder_items(rec, &items);
+            }
         });
-        Ok(Some((old_p, new_p_str)))
-    })?;
-    let Some((old_path, new_path)) = renamed else {
-        return Ok(());
-    };
+    });
+    let (old_path, new_path) = (old_p, new_p_str);
     app.emit("floaty-folder-changed", &folder_id).ok();
     log_line(
         &app,
@@ -1035,6 +1060,9 @@ pub(crate) fn sync_root(
     let previous_root = load_settings(&app).files_root;
     let target_root = match root {
         Some(r) if !r.trim().is_empty() => {
+            if !is_files_root_allowed(&r, &previous_root) {
+                return Err("choose the desktop's folder in the dialog first".into());
+            }
             let mut s = load_settings(&app);
             s.files_root = r.trim().to_string();
             write_settings(&app, &s);
@@ -1087,11 +1115,17 @@ pub(crate) fn sync_root(
         for w in s.iter() {
             if w.kind == "folder" {
                 if let Some(p) = w.data.get("path").and_then(|v| v.as_str()) {
-                    map.insert(p.to_string(), (w.id.clone(), "folder".to_string()));
+                    map.insert(
+                        crate::asset_scope::path_key(p),
+                        (w.id.clone(), "folder".to_string()),
+                    );
                 }
             } else if is_path_kind(&w.kind) {
                 if let Some(p) = w.data.get("target").and_then(|v| v.as_str()) {
-                    map.insert(p.to_string(), (w.id.clone(), w.kind.clone()));
+                    map.insert(
+                        crate::asset_scope::path_key(p),
+                        (w.id.clone(), w.kind.clone()),
+                    );
                 }
             }
         }
@@ -1170,14 +1204,15 @@ pub(crate) fn sync_root(
                 continue;
             }
             let path_str = path.to_string_lossy().to_string();
-            on_disk.insert(path_str.to_ascii_lowercase());
+            let path_norm = crate::asset_scope::path_key(&path_str);
+            on_disk.insert(path_norm.clone());
             if path.is_dir() {
                 // A watcher burst names what changed, so only that folder's
                 // items can be different. A full sync (`changed` is None) still
                 // reads every folder — that is the sync button, a root change
                 // and every recovery pass.
                 let known_folder = existing_map
-                    .get(&path_str)
+                    .get(&path_norm)
                     .is_some_and(|(_, kind)| kind == "folder");
                 if known_folder && changed.is_some_and(|paths| !change_touches(&path, paths)) {
                     dirs_count += 1;
@@ -1195,7 +1230,7 @@ pub(crate) fn sync_root(
                     }
                     continue;
                 };
-                match existing_map.get(&path_str) {
+                match existing_map.get(&path_norm) {
                     Some((fid, kind)) if kind == "folder" => {
                         let mut refreshed = true;
                         // The outer code does not hold the store here, so this
@@ -1243,7 +1278,7 @@ pub(crate) fn sync_root(
                 }
                 dirs_count += 1;
             } else {
-                if !existing_map.contains_key(&path_str) {
+                if !existing_map.contains_key(&path_norm) {
                     let (px, py) = next_pos(&mut occupied_positions);
                     // launchable entries are apps, everything else is a file
                     let kind = kind_for_path(&path, false);
@@ -1288,7 +1323,7 @@ pub(crate) fn sync_root(
                 if !mirrors_root_entry(&target_root, &path) {
                     continue;
                 }
-                if on_disk.contains(&path.to_ascii_lowercase()) {
+                if on_disk.contains(&crate::asset_scope::path_key(&path)) {
                     continue;
                 }
                 vanished.push(w.id.clone());
@@ -1415,12 +1450,12 @@ pub(crate) fn record_path(rec: &WidgetRecord) -> Option<String> {
 /// root about it (a shortcut written by Explorer, a root typed by hand), so the
 /// comparison folds case.
 pub(crate) fn mirrors_root_entry(root: &str, path: &str) -> bool {
-    let root = root.trim_end_matches(['\\', '/']).to_ascii_lowercase();
+    let root = crate::asset_scope::path_key(root);
     if root.is_empty() {
         return false;
     }
-    let path = path.to_ascii_lowercase();
-    match path.rfind(['\\', '/']) {
+    let path = crate::asset_scope::path_key(path);
+    match path.rfind('\\') {
         Some(cut) => path[..cut] == root,
         None => false,
     }
@@ -1496,5 +1531,23 @@ pub(crate) fn root_changed(
     // when the mirror could not run at all (a root gone read-only, a drive out).
     if let Err(err) = sync_root(None, app.clone(), true, changed) {
         log_line(app, &format!("watch: mirror failed: {err}"));
+    }
+}
+
+#[cfg(all(test, windows))]
+mod phase1_tests {
+    use super::*;
+
+    #[test]
+    fn create_lnk_handles_curly_quotes_without_shell_injection() {
+        let dir = tempfile::Builder::new()
+            .prefix("floaty-lnk-test-")
+            .tempdir()
+            .unwrap();
+        let target = dir.path().join("Bob\u{2019}s Notes; calc.txt");
+        std::fs::write(&target, b"hello").unwrap();
+        let lnk = dir.path().join("Bob\u{2019}s Notes.lnk");
+        create_lnk(&lnk, &target).unwrap();
+        assert!(lnk.is_file());
     }
 }

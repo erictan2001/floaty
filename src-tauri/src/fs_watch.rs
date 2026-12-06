@@ -137,10 +137,9 @@ fn watch_root(root: String, stop: Arc<AtomicBool>, app: AppHandle) {
 ///
 fn wait_for_retry(stop: &AtomicBool) -> bool {
     for _ in 0..(RETRY.as_millis() as u32 / 250) {
-        if stop.load(Ordering::Relaxed) {
+        if stop.load(Ordering::Relaxed) || crate::wait_or_shutdown(Duration::from_millis(250)) {
             return true;
         }
-        std::thread::sleep(Duration::from_millis(250));
     }
     false
 }
@@ -261,7 +260,9 @@ fn watch_loop(
         };
 
         if dir.issue().is_err() {
-            std::thread::sleep(Duration::from_millis(250));
+            if crate::wait_or_shutdown(Duration::from_millis(250)) {
+                return;
+            }
             continue;
         }
 
@@ -293,8 +294,9 @@ struct Batch {
 struct DirWatch {
     pub(crate) handle: windows::Win32::Foundation::HANDLE,
     pub(crate) event: windows::Win32::Foundation::HANDLE,
-    pub(crate) buffer: Vec<u8>,
-    pub(crate) overlapped: windows::Win32::System::IO::OVERLAPPED,
+    pub(crate) buffer: Box<[u8]>,
+    pub(crate) overlapped: Box<windows::Win32::System::IO::OVERLAPPED>,
+    pub(crate) pending: bool,
 }
 
 #[cfg(windows)]
@@ -339,16 +341,17 @@ impl DirWatch {
             }
         };
 
-        let overlapped = windows::Win32::System::IO::OVERLAPPED {
+        let overlapped = Box::new(windows::Win32::System::IO::OVERLAPPED {
             hEvent: event,
             ..Default::default()
-        };
+        });
 
         Ok(Self {
             handle,
             event,
-            buffer: vec![0u8; 64 * 1024],
+            buffer: vec![0u8; 64 * 1024].into_boxed_slice(),
             overlapped,
+            pending: false,
         })
     }
 
@@ -369,19 +372,26 @@ impl DirWatch {
                 true, // subtrees: a folder floatie shows what is inside it
                 FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME,
                 None,
-                Some(&mut self.overlapped),
+                Some(&mut *self.overlapped),
                 None,
             );
             match res {
-                Ok(()) => Ok(()),
+                Ok(()) => {
+                    self.pending = true;
+                    Ok(())
+                }
                 // An overlapped call that is still running reports this; it is
                 // the normal outcome, not a failure.
                 Err(err)
                     if err.code() == windows::core::HRESULT::from_win32(ERROR_IO_PENDING.0) =>
                 {
+                    self.pending = true;
                     Ok(())
                 }
-                Err(err) => Err(err),
+                Err(err) => {
+                    self.pending = false;
+                    Err(err)
+                }
             }
         }
     }
@@ -399,7 +409,9 @@ impl DirWatch {
         use windows::Win32::System::IO::GetOverlappedResult;
 
         let mut bytes: u32 = 0;
-        unsafe { GetOverlappedResult(self.handle, &self.overlapped, &mut bytes, false) }?;
+        let res = unsafe { GetOverlappedResult(self.handle, &*self.overlapped, &mut bytes, false) };
+        self.pending = false;
+        res?;
         Ok(parse_batch(&self.buffer, bytes, pending))
     }
 }
@@ -407,7 +419,15 @@ impl DirWatch {
 #[cfg(windows)]
 impl Drop for DirWatch {
     fn drop(&mut self) {
+        use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult};
         unsafe {
+            if self.pending {
+                let _ = CancelIoEx(self.handle, Some(&*self.overlapped));
+                let mut bytes: u32 = 0;
+                // Wait synchronously for kernel I/O cancellation before freeing buffer/overlapped.
+                let _ = GetOverlappedResult(self.handle, &*self.overlapped, &mut bytes, true);
+                self.pending = false;
+            }
             let _ = windows::Win32::Foundation::CloseHandle(self.handle);
             let _ = windows::Win32::Foundation::CloseHandle(self.event);
         }

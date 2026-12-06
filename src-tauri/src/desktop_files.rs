@@ -45,6 +45,38 @@ pub(crate) fn is_under_root(root: &str, path: &str) -> bool {
     path.starts_with(&format!("{root}\\")) || path.starts_with(&format!("{root}/"))
 }
 
+/// Resolve the user's real Windows Desktop directory via `FOLDERID_Desktop`
+/// (which handles OneDrive Desktop redirection), falling back to `%USERPROFILE%\Desktop`.
+pub(crate) fn windows_desktop_dir() -> Option<std::path::PathBuf> {
+    #[cfg(windows)]
+    {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::OsStringExt;
+        use windows::Win32::System::Com::CoTaskMemFree;
+        use windows::Win32::UI::Shell::{FOLDERID_Desktop, SHGetKnownFolderPath, KF_FLAG_DEFAULT};
+
+        if let Ok(pwstr) = unsafe { SHGetKnownFolderPath(&FOLDERID_Desktop, KF_FLAG_DEFAULT, None) }
+        {
+            let mut len = 0usize;
+            unsafe {
+                while *pwstr.0.add(len) != 0 {
+                    len += 1;
+                }
+                let path = std::path::PathBuf::from(OsString::from_wide(
+                    std::slice::from_raw_parts(pwstr.0, len),
+                ));
+                CoTaskMemFree(Some(pwstr.0 as *const _));
+                if !path.as_os_str().is_empty() {
+                    return Some(path);
+                }
+            }
+        }
+    }
+    std::env::var("USERPROFILE")
+        .ok()
+        .map(|home| std::path::Path::new(&home).join("Desktop"))
+}
+
 /// True when the path is one this app manages (a desktop item), i.e. deleting
 /// the floatie may delete the file as well. Anything else is left alone —
 /// removing the floatie for an installed program must not uninstall it.
@@ -53,8 +85,7 @@ pub(crate) fn is_desktop_item(app: &AppHandle, path: &str) -> bool {
     if !root.trim().is_empty() && is_under_root(&root, path) {
         return true;
     }
-    if let Ok(home) = std::env::var("USERPROFILE") {
-        let desktop = std::path::Path::new(&home).join("Desktop");
+    if let Some(desktop) = windows_desktop_dir() {
         if is_under_root(&desktop.to_string_lossy(), path) {
             return true;
         }
@@ -97,6 +128,7 @@ pub(crate) fn floaty_delete(id: String, app: AppHandle) -> Result<String, String
         s.remove(&id);
     });
     close_widget_async(&app, &id);
+    sync_top_overlay(&app);
     app.emit("floaty-widget-removed", &id).ok();
     log_line(&app, &format!("delete {id}: {note}"));
     Ok(note)
@@ -123,7 +155,8 @@ pub(crate) fn floaty_properties(id: String, app: AppHandle) -> Result<(), String
     shell_ops::properties(&path)
 }
 
-/// Rename on disk, keeping the widget's label, target and folder path in step.
+/// Rename on disk, keeping the widget's label, target and folder path (plus nested
+/// folder item targets) in step, and recording an undoable step.
 #[tauri::command]
 pub(crate) fn floaty_rename(
     id: String,
@@ -131,24 +164,51 @@ pub(crate) fn floaty_rename(
     app: AppHandle,
 ) -> Result<WidgetRecord, String> {
     let (kind, path) = widget_path(&app, &id)?;
+    if !is_desktop_item(&app, &path) {
+        return Err("only items on the desktop can be renamed on disk".into());
+    }
+    checkpoint(&app, "rename", &[&id]);
     let old = std::path::PathBuf::from(&path);
     let new_path = placement::rename_in_place(&old, &name)?;
+    let old_str = old.to_string_lossy().to_string();
     let new_str = new_path.to_string_lossy().to_string();
+    undo::add_disk(undo::DiskOp::moved(&old_str, &new_str));
     let new_name = new_path
         .file_name()
         .map(|f| f.to_string_lossy().to_string())
         .unwrap_or_else(|| name.clone());
+    let old_key = crate::asset_scope::path_key(&old_str);
+    let old_prefix = format!("{old_key}\\");
     let rec = store::with(&app, |s| -> Result<WidgetRecord, String> {
         s.edit(&id, |r| {
             if let Some(obj) = r.data.as_object_mut() {
                 obj.insert("name".to_string(), serde_json::Value::String(new_name));
-                obj.insert(
-                    "target".to_string(),
-                    serde_json::Value::String(new_str.clone()),
-                );
                 if kind == "folder" {
                     obj.insert(
                         "path".to_string(),
+                        serde_json::Value::String(new_str.clone()),
+                    );
+                    if let Some(serde_json::Value::Array(items)) = obj.get_mut("items") {
+                        for item in items.iter_mut() {
+                            if let Some(target_str) = item.get("target").and_then(|v| v.as_str()) {
+                                let item_key = crate::asset_scope::path_key(target_str);
+                                if let Some(rel) = item_key.strip_prefix(&old_prefix) {
+                                    let updated = new_path.join(rel);
+                                    if let Some(item_obj) = item.as_object_mut() {
+                                        item_obj.insert(
+                                            "target".to_string(),
+                                            serde_json::Value::String(
+                                                updated.to_string_lossy().into_owned(),
+                                            ),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    obj.insert(
+                        "target".to_string(),
                         serde_json::Value::String(new_str.clone()),
                     );
                 }
@@ -158,6 +218,9 @@ pub(crate) fn floaty_rename(
         .ok_or_else(|| "widget not found".to_string())
     })?;
     app.emit("floaty-widget-updated", &rec).ok();
+    if kind == "folder" {
+        app.emit("floaty-folder-changed", &id).ok();
+    }
     log_line(
         &app,
         &format!("renamed {id}: {} -> {new_str}", old.display()),
@@ -200,19 +263,7 @@ pub(crate) fn floaty_rename(
 }
 
 #[tauri::command]
-pub(crate) fn floaty_show_settings(app: AppHandle) -> Result<(), String> {
-    show_settings(&app).map_err(|e| {
-        log_line(&app, &format!("show_settings FAILED: {e}"));
-        e.to_string()
-    })
-}
-
-#[tauri::command]
 pub(crate) fn floaty_quit(app: AppHandle) {
-    #[cfg(windows)]
-    {
-        desktop_pin::cleanup_hook();
-    }
     app.exit(0);
 }
 

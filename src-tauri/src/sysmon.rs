@@ -13,6 +13,7 @@
 //! with the numbers we quote for floaty's own cost.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter};
 
 /// Sample period bounds (ms).
@@ -20,17 +21,28 @@ const MIN_INTERVAL_MS: u32 = 250;
 const MAX_INTERVAL_MS: u32 = 10_000;
 const DEFAULT_INTERVAL_MS: u32 = 1000;
 /// History depth the widget keeps for its graph (samples, not seconds).
+#[allow(dead_code)]
 pub const HISTORY: usize = 60;
 
-static CLIENTS: AtomicU32 = AtomicU32::new(0);
-static RUNNING: AtomicBool = AtomicBool::new(false);
+#[derive(Default)]
+struct SamplerLifecycle {
+    clients: usize,
+    running: bool,
+    stop: Option<Arc<AtomicBool>>,
+}
+
+static STATE: Mutex<SamplerLifecycle> = Mutex::new(SamplerLifecycle {
+    clients: 0,
+    running: false,
+    stop: None,
+});
 static INTERVAL_MS: AtomicU32 = AtomicU32::new(DEFAULT_INTERVAL_MS);
 
 #[derive(Clone, PartialEq, serde::Serialize)]
 pub struct SysmonSample {
     /// 0..100 whole-machine CPU busy time
     pub(crate) cpu: f32,
-    /// 0..100 summed 3D-engine GPU utilisation
+    /// 0..100 summed 3D-engine GPU utilisation, or -1.0 when unavailable
     pub(crate) gpu: f32,
     /// 0..100 physical memory in use
     pub(crate) ram: f32,
@@ -43,41 +55,48 @@ pub fn start(app: &AppHandle, interval_ms: Option<u32>) {
     if let Some(ms) = interval_ms {
         set_interval(ms);
     }
-    CLIENTS.fetch_add(1, Ordering::SeqCst);
-    spawn(app);
+    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    state.clients += 1;
+    spawn_locked(app, &mut state);
 }
 
-fn spawn(app: &AppHandle) {
-    if RUNNING.swap(true, Ordering::SeqCst) {
-        return; // a sampler is already up
+fn spawn_locked(app: &AppHandle, state: &mut SamplerLifecycle) {
+    if state.running || state.clients == 0 {
+        return;
     }
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    state.stop = Some(stop_flag.clone());
+    state.running = true;
     let app = app.clone();
     std::thread::spawn(move || {
-        if let Err(e) = sample_loop(&app) {
+        if let Err(e) = sample_loop(&app, &stop_flag) {
             crate::log_line(&app, &format!("[sysmon] sampling stopped: {e}"));
         }
-        RUNNING.store(false, Ordering::SeqCst);
+        let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        s.running = false;
+        s.stop = None;
     });
 }
 
 /// Release one widget's claim; sampling stops once nobody is watching.
 pub fn stop() {
-    let prev = CLIENTS.fetch_sub(1, Ordering::SeqCst);
-    if prev <= 1 {
-        CLIENTS.store(0, Ordering::SeqCst);
+    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    state.clients = state.clients.saturating_sub(1);
+    if state.clients == 0 {
+        if let Some(flag) = &state.stop {
+            flag.store(true, Ordering::SeqCst);
+        }
     }
 }
 
 /// Bring the sampler back if its thread died (a sleep can kill the PDH query)
 /// without touching the ref-count: only revives when a widget is still watching.
 pub fn ensure_running(app: &AppHandle, interval_ms: Option<u32>) {
-    if RUNNING.load(Ordering::SeqCst) || CLIENTS.load(Ordering::SeqCst) == 0 {
-        return;
-    }
     if let Some(ms) = interval_ms {
         set_interval(ms);
     }
-    spawn(app);
+    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    spawn_locked(app, &mut state);
 }
 
 pub fn set_interval(ms: u32) {
@@ -88,7 +107,7 @@ pub fn set_interval(ms: u32) {
 }
 
 pub fn is_running() -> bool {
-    RUNNING.load(Ordering::SeqCst)
+    STATE.lock().unwrap_or_else(|e| e.into_inner()).running
 }
 
 // ------------------------------------------------------------- pure helpers ---
@@ -113,26 +132,40 @@ fn is_3d_engine(instance: &str) -> bool {
 // ------------------------------------------------------------------- sampler ---
 
 #[cfg(windows)]
-fn sample_loop(app: &AppHandle) -> Result<(), String> {
+fn sample_loop(app: &AppHandle, stop_flag: &AtomicBool) -> Result<(), String> {
     let mut cpu = CpuMeter::new();
-    let mut gpu = GpuMeter::new()?;
+    let mut gpu = match GpuMeter::new() {
+        Ok(m) => Some(m),
+        Err(e) => {
+            crate::log_line(
+                app,
+                &format!("[sysmon] GPU counters unavailable ({e}); continuing with CPU/RAM"),
+            );
+            None
+        }
+    };
     crate::log_line(
         app,
         &format!(
-            "[sysmon] sampling every {}ms (cpu=GetSystemTimes, gpu=PDH 3D engine, ram=GlobalMemoryStatusEx)",
-            INTERVAL_MS.load(Ordering::Relaxed)
+            "[sysmon] sampling every {}ms (cpu=GetSystemTimes, gpu={}, ram=GlobalMemoryStatusEx)",
+            INTERVAL_MS.load(Ordering::Relaxed),
+            if gpu.is_some() {
+                "PDH 3D engine"
+            } else {
+                "unavailable"
+            }
         ),
     );
 
     let mut logged = false;
-    while CLIENTS.load(Ordering::SeqCst) > 0 {
+    while !stop_flag.load(Ordering::SeqCst) {
         // sleep in slices so removing the widget stops us promptly
         let period = INTERVAL_MS
             .load(Ordering::Relaxed)
             .clamp(MIN_INTERVAL_MS, MAX_INTERVAL_MS);
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(period as u64);
         while std::time::Instant::now() < deadline {
-            if CLIENTS.load(Ordering::SeqCst) == 0 {
+            if stop_flag.load(Ordering::SeqCst) {
                 return Ok(());
             }
             std::thread::sleep(std::time::Duration::from_millis(50));
@@ -141,7 +174,7 @@ fn sample_loop(app: &AppHandle) -> Result<(), String> {
         let (ram, used_mb, total_mb) = mem_sample();
         let sample = SysmonSample {
             cpu: cpu.sample(),
-            gpu: gpu.sample(),
+            gpu: gpu.as_mut().map(|g| g.sample()).unwrap_or(-1.0),
             ram,
             mem_used_mb: used_mb,
             mem_total_mb: total_mb,
@@ -162,7 +195,7 @@ fn sample_loop(app: &AppHandle) -> Result<(), String> {
 }
 
 #[cfg(not(windows))]
-fn sample_loop(_app: &AppHandle) -> Result<(), String> {
+fn sample_loop(_app: &AppHandle, _stop_flag: &AtomicBool) -> Result<(), String> {
     Err("system monitoring is windows-only".into())
 }
 
@@ -215,12 +248,12 @@ fn filetime_u64(ft: windows::Win32::Foundation::FILETIME) -> u64 {
 }
 
 /// PDH query over `\GPU Engine(*)`: one handle per sampler, re-read per tick.
+/// Uses `Vec<u64>` backing so the buffer is always 8-byte aligned for `PDH_FMT_COUNTERVALUE_ITEM_W`.
 #[cfg(windows)]
 struct GpuMeter {
     pub(crate) query: windows::Win32::System::Performance::PDH_HQUERY,
     pub(crate) counter: windows::Win32::System::Performance::PDH_HCOUNTER,
-    /// reused instance buffer (PDH writes PDH_FMT_COUNTERVALUE_ITEM_W array)
-    pub(crate) buf: Vec<u8>,
+    pub(crate) buf: Vec<u64>,
 }
 
 #[cfg(windows)]
@@ -284,8 +317,9 @@ impl GpuMeter {
                 None,
             );
             if st == PDH_MORE_DATA {
-                if self.buf.len() < size as usize {
-                    self.buf.resize(size as usize, 0);
+                let needed_u64 = (size as usize).div_ceil(std::mem::size_of::<u64>());
+                if self.buf.len() < needed_u64 {
+                    self.buf.resize(needed_u64, 0);
                 }
                 st = PdhGetFormattedCounterArrayW(
                     self.counter,
@@ -388,12 +422,6 @@ pub(crate) fn floaty_sysmon_set_interval(ms: u32) {
     set_interval(ms);
 }
 
-/// Number of samples the widget graph keeps — one source of truth.
-#[tauri::command]
-pub(crate) fn floaty_sysmon_history() -> usize {
-    HISTORY
-}
-
 /// False when the sampler could not start (e.g. no GPU performance counters),
 /// which lets the widget say so instead of showing dashes forever.
 #[tauri::command]
@@ -447,7 +475,7 @@ mod tests {
         // callers may release more often than they claim
         stop();
         stop();
-        assert_eq!(CLIENTS.load(Ordering::SeqCst), 0);
+        assert_eq!(STATE.lock().unwrap().clients, 0);
         // nothing has claimed a sampler in this test binary
         assert!(!is_running());
     }

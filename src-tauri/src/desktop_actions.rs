@@ -46,7 +46,7 @@ pub(crate) fn folder_under(
                 break;
             }
         }
-        hit.map(|(_, dir)| (String::new(), dir))
+        hit
     })
 }
 
@@ -158,10 +158,24 @@ pub(crate) fn floaty_drop_paths(
     if incoming.is_empty() {
         return Err("nothing that still exists was dropped".into());
     }
-    let dest_dir = folder_under(&app, x as f64, y as f64)
-        .map(|(_, dir)| dir)
+    let folder_hit = folder_under(&app, x as f64, y as f64);
+    let dest_dir = folder_hit
+        .as_ref()
+        .map(|(_, dir)| dir.clone())
         .unwrap_or_else(|| root.clone());
     let into_a_folder = dest_dir != root;
+    let folder_ids: Vec<&str> = folder_hit
+        .as_ref()
+        .map(|(id, _)| id.as_str())
+        .filter(|id| !id.is_empty())
+        .into_iter()
+        .collect();
+    checkpoint(&app, "drop", &folder_ids);
+    let existing_before: std::collections::HashSet<String> = if !into_a_folder {
+        store::with(&app, |s| s.iter().map(|r| r.id.clone()).collect())
+    } else {
+        std::collections::HashSet::new()
+    };
     let mut landed: Vec<String> = Vec::new();
     let mut refused: Vec<String> = Vec::new();
     for path in &incoming {
@@ -187,19 +201,27 @@ pub(crate) fn floaty_drop_paths(
                 // arrives, and a folder across volumes is not copied here (a recursive copy is
                 // not a drop's job) — the failure is reported instead of a half-copied directory
                 let result: Result<std::path::PathBuf, String> = if copying {
-                    let dest = placement::free_name(&dest_dir, &name);
                     if path.is_dir() {
                         Err("a folder on another drive is left where it is".into())
                     } else {
-                        std::fs::copy(path, &dest)
-                            .map(|_| dest)
-                            .map_err(|e| e.to_string())
+                        match placement::free_name(&dest_dir, &name) {
+                            Ok(dest) => std::fs::copy(path, &dest)
+                                .map(|_| dest)
+                                .map_err(|e| e.to_string()),
+                            Err(e) => Err(e),
+                        }
                     }
                 } else {
                     placement::place_into(path, &dest_dir, None)
                 };
                 match result {
                     Ok(dest) => {
+                        let dest_str = dest.to_string_lossy().into_owned();
+                        if copying {
+                            undo::add_disk(undo::DiskOp::discard(&dest_str));
+                        } else {
+                            undo::add_disk(undo::DiskOp::moved(&path.to_string_lossy(), &dest_str));
+                        }
                         log_line(
                             &app,
                             &format!(
@@ -213,7 +235,7 @@ pub(crate) fn floaty_drop_paths(
                                 dest.display()
                             ),
                         );
-                        landed.push(dest.to_string_lossy().into_owned());
+                        landed.push(dest_str);
                     }
                     Err(why) => refused.push(format!("{}: {why}", path.display())),
                 }
@@ -227,6 +249,14 @@ pub(crate) fn floaty_drop_paths(
                 };
                 match place_item_in_dir(&dest_dir, &item, Some(&root)) {
                     Ok((placed, log)) => {
+                        if !path.exists() {
+                            undo::add_disk(undo::DiskOp::moved(
+                                &path.to_string_lossy(),
+                                &placed.target,
+                            ));
+                        } else if placed.target != path.to_string_lossy().as_ref() {
+                            undo::add_disk(undo::DiskOp::discard(&placed.target));
+                        }
                         log_line(&app, &log);
                         landed.push(placed.target);
                     }
@@ -241,6 +271,17 @@ pub(crate) fn floaty_drop_paths(
     // The watcher's own pass: whatever arrived gets a record, the same way a file dropped
     // into the root from Explorer always has.
     let _ = sync_root(None, app.clone(), true, None);
+    if !into_a_folder {
+        let created_ids: Vec<String> = store::with(&app, |s| {
+            s.iter()
+                .filter(|r| !existing_before.contains(&r.id))
+                .map(|r| r.id.clone())
+                .collect()
+        });
+        for cid in created_ids {
+            undo::add_created(&cid);
+        }
+    }
     // ...and then the records are placed where the pointer was, cascading so that five
     // files dropped together are not five floaties under one another.
     let placed = place_arrived(&app, &landed, x, y);
@@ -316,9 +357,8 @@ pub(crate) fn place_arrived(app: &AppHandle, landed: &[String], x: i32, y: i32) 
     placed
 }
 
-/// Paste onto the desktop: the clipboard's files, or a path copied as text.
-#[tauri::command]
-pub(crate) fn floaty_clipboard_paste(x: i32, y: i32, app: AppHandle) -> Result<String, String> {
+/// Paste onto the desktop from the Windows clipboard (internal hotkey path only).
+pub(crate) fn clipboard_paste_at(x: i32, y: i32, app: AppHandle) -> Result<String, String> {
     let mut paths: Vec<std::path::PathBuf> = exchange::clipboard_files();
     let from = if paths.is_empty() {
         match exchange::clipboard_text() {
@@ -349,43 +389,6 @@ pub(crate) fn floaty_clipboard_paste(x: i32, y: i32, app: AppHandle) -> Result<S
     Ok(report)
 }
 
-/// Put these floaties' files on the clipboard, so Explorer and every other app can paste
-/// them. `cut` stages the same list for floaty's own next paste, which *moves* them.
-#[tauri::command]
-pub(crate) fn floaty_clipboard_copy(
-    ids: Vec<String>,
-    cut: bool,
-    app: AppHandle,
-) -> Result<usize, String> {
-    let paths: Vec<std::path::PathBuf> = store::with(&app, |s| {
-        ids.iter()
-            .filter_map(|id| s.get(id))
-            // `target` for a file, `path` for a folder — the same two keys the drop
-            // placement reads, because a widget's file lives wherever its kind says it does
-            .filter_map(|rec| {
-                ["target", "path"]
-                    .iter()
-                    .find_map(|key| rec.data.get(*key).and_then(|v| v.as_str()))
-            })
-            .map(std::path::PathBuf::from)
-            .collect()
-    });
-    if paths.is_empty() {
-        return Err("nothing to copy".into());
-    }
-    exchange::set_clipboard_files(&paths)?;
-    CUT.store(if cut { paths.clone() } else { Vec::new() });
-    log_line(
-        &app,
-        &format!(
-            "clipboard: {} item(s) {}",
-            paths.len(),
-            if cut { "cut" } else { "copied" }
-        ),
-    );
-    Ok(paths.len())
-}
-
 /// The key that pastes the clipboard onto the desktop, under the pointer.
 ///
 /// Global rather than a page shortcut for the same reason the launcher has one: the
@@ -404,7 +407,7 @@ pub(crate) const UNDO_ACCELERATOR: &str = "Ctrl+Alt+Z";
 
 /// The key that replays an undone change. Same reasoning as the undo key, same modifier
 /// family: a global shortcut has to be one no other application expects to keep.
-pub(crate) const REDO_ACCELERATOR: &str = "Ctrl+Shift+Z";
+pub(crate) const REDO_ACCELERATOR: &str = "Ctrl+Alt+Shift+Z";
 
 /// Undo the last change, driven by the shortcut rather than a page.
 pub(crate) fn undo_from_shortcut(app: &AppHandle) {
@@ -441,25 +444,7 @@ pub(crate) fn paste_at_cursor(app: &AppHandle) -> Result<String, String> {
     // into a place on a screen, and when it goes wrong that is the only thing worth seeing.
     let (x, y) = virtual_at_physical(app, px, py)
         .ok_or_else(|| format!("no screen to paste onto (the pointer reads as {px},{py})"))?;
-    floaty_clipboard_paste(x.round() as i32, y.round() as i32, app.clone())
-}
-
-/// The floaties that were cut, held here rather than in the clipboard: a cut is a promise
-/// about *our* next paste, and pretending otherwise by rewriting the clipboard's drop
-/// effect is how a paste into another app moves a file the user only meant to copy.
-pub(crate) static CUT: std::sync::Mutex<Vec<std::path::PathBuf>> =
-    std::sync::Mutex::new(Vec::new());
-
-pub(crate) trait CutStore {
-    fn store(&self, paths: Vec<std::path::PathBuf>);
-}
-
-impl CutStore for std::sync::Mutex<Vec<std::path::PathBuf>> {
-    fn store(&self, paths: Vec<std::path::PathBuf>) {
-        if let Ok(mut guard) = self.lock() {
-            *guard = paths;
-        }
-    }
+    clipboard_paste_at(x.round() as i32, y.round() as i32, app.clone())
 }
 
 /// Where the pointer is, in physical px.

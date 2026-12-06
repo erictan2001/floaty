@@ -10,8 +10,8 @@
 
 use crate::*;
 use serde::{Deserialize, Serialize};
-use std::sync::Mutex;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
 
 pub(crate) const FOCUS_SCENE_NAME: &str = "Focus";
@@ -52,7 +52,7 @@ impl Phase {
 }
 
 /// The motion values Focus Flow replaced, so they can be handed back.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MotionBackup {
     pub animation_mode: String,
     pub animated_ratio: f64,
@@ -126,10 +126,8 @@ pub(crate) fn new_state() -> FocusState {
 }
 
 pub(crate) fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
+    static CLOCK_ORIGIN: OnceLock<Instant> = OnceLock::new();
+    CLOCK_ORIGIN.get_or_init(Instant::now).elapsed().as_millis() as u64
 }
 
 fn secs_ceil(ms: u64) -> u64 {
@@ -337,6 +335,37 @@ pub fn restored_motion(backup: &MotionBackup, live: &FloatSettings) -> Option<(S
     changed.then_some((mode, ratio))
 }
 
+fn motion_backup_file(app: &AppHandle) -> std::path::PathBuf {
+    store::app_data_dir(app).join("focus-motion-backup.json")
+}
+
+fn save_motion_backup_file(app: &AppHandle, backup: &MotionBackup) {
+    if let Ok(json) = serde_json::to_string_pretty(backup) {
+        let _ = store::write_text_atomic(&motion_backup_file(app), &json);
+    }
+}
+
+fn clear_motion_backup_file(app: &AppHandle) {
+    let _ = std::fs::remove_file(motion_backup_file(app));
+}
+
+/// Restore any motion backup left on disk if the app crashed or exited while
+/// Focus Flow had calmed desktop motion.
+pub(crate) fn restore_stale_backup(app: &AppHandle) {
+    let path = motion_backup_file(app);
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return;
+    };
+    if let Ok(backup) = serde_json::from_str::<MotionBackup>(&text) {
+        hand_back_motion(app, &backup);
+        log_line(
+            app,
+            "focus: restored motion settings left from previous session",
+        );
+    }
+    let _ = std::fs::remove_file(&path);
+}
+
 fn capture_calm(app: &AppHandle) -> Option<MotionBackup> {
     let live = load_settings(app);
     let (calm, backup) = calm_motion(&live);
@@ -345,6 +374,7 @@ fn capture_calm(app: &AppHandle) -> Option<MotionBackup> {
         // still the ones to hand back (which is a no-op if unchanged).
         return Some(backup);
     }
+    save_motion_backup_file(app, &backup);
     write_settings(app, &calm);
     app.emit("floaty-settings-changed", &calm).ok();
     Some(backup)
@@ -352,26 +382,23 @@ fn capture_calm(app: &AppHandle) -> Option<MotionBackup> {
 
 fn hand_back_motion(app: &AppHandle, backup: &MotionBackup) {
     let live = load_settings(app);
-    let Some((mode, ratio)) = restored_motion(backup, &live) else {
-        return;
-    };
-    let mut s = live;
-    s.animation_mode = mode;
-    s.animated_ratio = ratio;
-    write_settings(app, &s);
-    app.emit("floaty-settings-changed", &s).ok();
+    if let Some((mode, ratio)) = restored_motion(backup, &live) {
+        let mut s = live;
+        s.animation_mode = mode;
+        s.animated_ratio = ratio;
+        write_settings(app, &s);
+        app.emit("floaty-settings-changed", &s).ok();
+    }
+    clear_motion_backup_file(app);
 }
 
 // ---------- session transitions ----------
 
-/// Move a running session to `now`, applying phase-boundary motion changes.
-///
-/// `owner_generation` is what a background worker passes: a value that no longer
-/// matches the live session means the worker is stale and must stop. A `None`
-/// owner is an authoritative read from the UI and always works on the live state.
 fn refresh(app: &AppHandle, owner_generation: Option<u64>) -> Option<FocusView> {
     let state = app.try_state::<FocusState>()?;
     let view;
+    let mut need_calm = false;
+    let mut to_restore: Option<MotionBackup> = None;
     let now = now_ms();
     {
         let mut inner = state.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -406,21 +433,30 @@ fn refresh(app: &AppHandle, owner_generation: Option<u64>) -> Option<FocusView> 
         inner.deadline_ms = Some(now.saturating_add(plan.remaining_ms));
 
         if inner.phase != previous {
-            // Motion ownership is changed under the session lock so a stop
-            // cannot interleave between the settings write and the backup.
             match inner.phase {
                 Phase::Focus if inner.motion.is_none() => {
-                    inner.motion = capture_calm(app);
+                    need_calm = true;
                 }
                 Phase::Break => {
-                    if let Some(backup) = inner.motion.take() {
-                        hand_back_motion(app, &backup);
-                    }
+                    to_restore = inner.motion.take();
                 }
                 _ => {}
             }
         }
         view = inner.view(now);
+    }
+
+    // Release FocusState before performing disk/settings I/O.
+    if need_calm {
+        if let Some(backup) = capture_calm(app) {
+            if let Ok(mut inner) = state.0.lock() {
+                if inner.phase == Phase::Focus && inner.motion.is_none() {
+                    inner.motion = Some(backup);
+                }
+            }
+        }
+    } else if let Some(backup) = to_restore {
+        hand_back_motion(app, &backup);
     }
 
     app.emit("floaty-focus-changed", &view).ok();
@@ -429,7 +465,9 @@ fn refresh(app: &AppHandle, owner_generation: Option<u64>) -> Option<FocusView> 
 
 fn spawn_worker(app: AppHandle, generation: u64) {
     std::thread::spawn(move || loop {
-        std::thread::sleep(Duration::from_millis(200));
+        if crate::wait_or_shutdown(Duration::from_millis(200)) {
+            return;
+        }
         if refresh(&app, Some(generation)).is_none() {
             return;
         }
@@ -457,25 +495,34 @@ pub(crate) fn start_session(
         floaty_scene_apply(id, app.clone())?;
     }
 
+    // Capture calm motion outside the session lock, then record backup atomically with start.
+    let backup = capture_calm(app);
     let generation;
-    {
+    let started_ok = {
         let state = app.state::<FocusState>();
         let mut inner = state.0.lock().unwrap_or_else(|e| e.into_inner());
         if inner.phase != Phase::Idle {
-            return Err("a focus session is already running".to_string());
+            generation = 0;
+            false
+        } else {
+            inner.generation = inner.generation.wrapping_add(1);
+            generation = inner.generation;
+            inner.phase = Phase::Focus;
+            inner.running = true;
+            inner.focus_secs = focus_secs;
+            inner.break_secs = break_secs;
+            inner.rounds = 0;
+            inner.remaining_ms = focus_secs.saturating_mul(1000);
+            inner.deadline_ms = Some(now_ms().saturating_add(inner.remaining_ms));
+            inner.motion = backup.clone();
+            true
         }
-        inner.generation = inner.generation.wrapping_add(1);
-        generation = inner.generation;
-        inner.phase = Phase::Focus;
-        inner.running = true;
-        inner.focus_secs = focus_secs;
-        inner.break_secs = break_secs;
-        inner.rounds = 0;
-        inner.remaining_ms = focus_secs.saturating_mul(1000);
-        inner.deadline_ms = Some(now_ms().saturating_add(inner.remaining_ms));
-        // Under the same lock: a stop cannot slip between the write and the
-        // backup, which would leave calm motion behind after the session ended.
-        inner.motion = capture_calm(app);
+    };
+    if !started_ok {
+        if let Some(b) = backup {
+            hand_back_motion(app, &b);
+        }
+        return Err("a focus session is already running".to_string());
     }
 
     spawn_worker(app.clone(), generation);
@@ -528,13 +575,15 @@ pub(crate) fn pause_or_resume(app: &AppHandle) -> Result<FocusView, String> {
 /// End the session (idle is a no-op) and hand back the motion values it owns.
 pub(crate) fn stop_session(app: &AppHandle) -> FocusView {
     let view;
-    {
+    let backup = {
         let state = app.state::<FocusState>();
         let mut inner = state.0.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(backup) = end_session(&mut inner) {
-            hand_back_motion(app, &backup);
-        }
+        let hand_back = end_session(&mut inner);
         view = inner.view(now_ms());
+        hand_back
+    };
+    if let Some(backup) = backup {
+        hand_back_motion(app, &backup);
     }
     app.emit("floaty-focus-changed", &view).ok();
     view

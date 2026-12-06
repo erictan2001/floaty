@@ -110,8 +110,7 @@ pub(crate) use audio::{
 };
 
 pub(crate) use sysmon::{
-    floaty_sysmon_history, floaty_sysmon_set_interval, floaty_sysmon_start, floaty_sysmon_status,
-    floaty_sysmon_stop,
+    floaty_sysmon_set_interval, floaty_sysmon_start, floaty_sysmon_status, floaty_sysmon_stop,
 };
 
 // ---------- app ----------
@@ -244,6 +243,8 @@ pub fn run() {
             start_presence_watch(handle.clone());
             log_line(&handle, "=== floaty starting ===");
             log_line(&handle, &format!("backend build {}", env!("FLOATY_BUILD_MARK")));
+
+            focus::restore_stale_backup(&handle);
 
             #[cfg(windows)]
             {
@@ -464,6 +465,7 @@ pub fn run() {
             // A pin survives a restart: whatever was pinned comes back in the top
             // layer, which means building that layer again.
             sync_top_overlay(&handle);
+            OVERLAYS_READY.store(true, std::sync::atomic::Ordering::SeqCst);
 
             let (installed, rejected) = plugins::install_from(&plugins_dir(&handle));
             if !installed.is_empty() || !rejected.is_empty() {
@@ -513,8 +515,6 @@ pub fn run() {
             floaty_presence,
             floaty_drop_paths,
             floaty_install_drop_target,
-            floaty_clipboard_paste,
-            floaty_clipboard_copy,
             floaty_gesture_begin,
             floaty_gesture_end,
             floaty_check_update,
@@ -523,10 +523,8 @@ pub fn run() {
             floaty_reveal,
             floaty_properties,
             floaty_rename,
-            floaty_show_settings,
             floaty_quit,
             floaty_plugins,
-            floaty_plugins_dir,
             floaty_open_plugins_dir,
             floaty_rescan_plugins,
             floaty_install_plugin,
@@ -536,6 +534,7 @@ pub fn run() {
             floaty_set_settings,
             floaty_root_guard,
             floaty_pick_root,
+            floaty_pick_live2d_root,
             floaty_confirm_root,
             floaty_scan_apps,
             floaty_add_launcher,
@@ -573,7 +572,6 @@ pub fn run() {
             floaty_sysmon_start,
             floaty_sysmon_stop,
             floaty_sysmon_set_interval,
-            floaty_sysmon_history,
             floaty_sysmon_status,
             floaty_scene_list,
             floaty_scene_save,
@@ -596,8 +594,12 @@ pub fn run() {
                 event,
                 tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit
             ) {
-                STORE_DIRTY.store(false, std::sync::atomic::Ordering::SeqCst);
-                write_store_now(app);
+                if STORE_DIRTY.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                    write_store_now(app);
+                }
+                if matches!(event, tauri::RunEvent::Exit) {
+                    signal_shutdown();
+                }
             }
         });
 }
@@ -1037,7 +1039,7 @@ mod tests {
     fn a_new_folder_is_named_the_way_windows_names_one() {
         let dir = scratch_dir("newfolder");
         assert_eq!(
-            placement::free_name(&dir, placement::NEW_FOLDER_BASE),
+            placement::free_name(&dir, placement::NEW_FOLDER_BASE).unwrap(),
             dir.join("New folder")
         );
 
@@ -1323,7 +1325,7 @@ mod tests {
         assert!(file_inside.exists());
 
         let dest_dir = folder_dir.parent().unwrap();
-        let dest_file = placement::free_name(dest_dir, file_inside.file_name().unwrap());
+        let dest_file = placement::free_name(dest_dir, file_inside.file_name().unwrap()).unwrap();
         assert_eq!(dest_file, temp_dir.join("doc.txt"));
 
         std::fs::rename(&file_inside, &dest_file).unwrap();
@@ -1336,7 +1338,7 @@ mod tests {
         std::fs::write(sub_inside.join("inner.txt"), "inner").unwrap();
         assert!(sub_inside.exists());
 
-        let dest_sub = placement::free_name(dest_dir, sub_inside.file_name().unwrap());
+        let dest_sub = placement::free_name(dest_dir, sub_inside.file_name().unwrap()).unwrap();
         assert_eq!(dest_sub, temp_dir.join("SubProject"));
 
         std::fs::rename(&sub_inside, &dest_sub).unwrap();
@@ -1349,22 +1351,45 @@ mod tests {
 
     #[test]
     fn test_fast_ico_and_url_extraction() {
-        // Test with real Steam game url if present
-        let test_url = r"C:\Users\erict\OneDrive\Desktop\games\Magical Princess.url";
-        if std::path::Path::new(test_url).exists() {
-            let icon = try_extract_fast_url(test_url)
-                .expect("try_extract_fast_url should successfully extract Steam icon");
-            // Whichever form it comes back in — a stored file url, or an inlined
-            // data url when there is no icons folder to write to — it has to be a
-            // real, readable icon, because that is what the tile renders.
-            let (w, h) = icons::pixel_size(&icon).expect("a readable png");
-            assert!(w >= 32 && h >= 32, "{w}x{h}");
-            assert!(!icons::is_missing(&icon));
-            assert!(
-                icons::read(&icon).unwrap().len() > 1000,
-                "should produce high-res icon data"
-            );
+        let dir = tempfile::Builder::new()
+            .prefix("floaty-url-ico-test-")
+            .tempdir()
+            .unwrap();
+        let ico_path = dir.path().join("app.ico");
+        // Build a synthetic valid 16x16 PNG wrapped inside an ICO directory entry so the
+        // test exercises try_extract_fast_url -> try_extract_fast_ico with zero host deps.
+        let mut png_bytes = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut png_bytes, 16, 16);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut writer = enc.write_header().unwrap();
+            let pixels = vec![0xffu8; 16 * 16 * 4];
+            writer.write_image_data(&pixels).unwrap();
         }
+        let mut ico = Vec::new();
+        ico.extend_from_slice(&[0, 0, 1, 0, 1, 0]); // ICONDIR: reserved=0, type=1, count=1
+        ico.extend_from_slice(&[16, 16, 0, 0, 1, 0, 32, 0]); // 16x16, 32bpp
+        ico.extend_from_slice(&(png_bytes.len() as u32).to_le_bytes());
+        ico.extend_from_slice(&22u32.to_le_bytes()); // offset 6+16
+        ico.extend_from_slice(&png_bytes);
+        std::fs::write(&ico_path, &ico).unwrap();
+
+        let url_path = dir.path().join("SyntheticGame.url");
+        std::fs::write(
+            &url_path,
+            format!(
+                "[InternetShortcut]\r\nURL=steam://rungameid/1\r\nIconFile={}\r\nIconIndex=0\r\n",
+                ico_path.display()
+            ),
+        )
+        .unwrap();
+
+        let icon = try_extract_fast_url(&url_path.to_string_lossy())
+            .expect("try_extract_fast_url should extract .url -> .ico icon");
+        let (w, h) = icons::pixel_size(&icon).expect("a readable png");
+        assert_eq!((w, h), (16, 16));
+        assert!(!icons::is_missing(&icon));
     }
 
     #[test]
@@ -1411,226 +1436,14 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn test_windows_startup_configuration() {
-        use windows::core::PCWSTR;
-        use windows::Win32::System::Registry::{
-            RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
-            HKEY_CURRENT_USER, KEY_ALL_ACCESS, KEY_READ, REG_DWORD,
-        };
-
-        let serialize: Vec<u16> =
-            "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Serialize\0"
-                .encode_utf16()
-                .collect();
-
-        // A REG_DWORD's state before this test touched it: `Some(v)` if it existed, `None`
-        // if it did not.
-        let read_dword = |key: HKEY, name: &str| -> Option<u32> {
-            let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
-            let mut data = 0u32;
-            let mut data_len = 4u32;
-            let mut val_type = REG_DWORD;
-            let ok = unsafe {
-                RegQueryValueExW(
-                    key,
-                    PCWSTR(wide.as_ptr()),
-                    None,
-                    Some(&mut val_type),
-                    Some(&mut data as *mut u32 as *mut u8),
-                    Some(&mut data_len),
-                )
-                .is_ok()
-            };
-            ok.then_some(data)
-        };
-        // Put one back exactly as it was: its value, or no value at all.
-        let restore_dword = |key: HKEY, name: &str, prior: Option<u32>| {
-            let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
-            unsafe {
-                match prior {
-                    Some(value) => {
-                        let bytes = value.to_ne_bytes();
-                        let _ = RegSetValueExW(
-                            key,
-                            PCWSTR(wide.as_ptr()),
-                            None,
-                            REG_DWORD,
-                            Some(&bytes),
-                        );
-                    }
-                    None => {
-                        let _ = RegDeleteValueW(key, PCWSTR(wide.as_ptr()));
-                    }
-                }
-            }
-        };
-
-        // The two values this test asserts on live in the *real* user profile, and the call
-        // under test writes them. A test must not change the machine it runs on, so read
-        // what is there first and put it back afterwards — the same shape the Run-key half
-        // below already uses for its Floaty entry.
-        let mut prior_delay = None;
-        let mut prior_idle = None;
-        unsafe {
-            let mut key = HKEY::default();
-            if RegOpenKeyExW(
-                HKEY_CURRENT_USER,
-                PCWSTR(serialize.as_ptr()),
-                None,
-                KEY_ALL_ACCESS,
-                &mut key,
-            )
-            .is_ok()
-            {
-                prior_delay = read_dword(key, "StartupDelayInMSec");
-                prior_idle = read_dword(key, "WaitForIdleState");
-                let _ = RegCloseKey(key);
-            }
-        }
-
-        set_windows_startup_delay_zero();
-        prioritize_run_key_entry();
-
-        // Verify Serialize key
-        unsafe {
-            let mut key = HKEY::default();
-            let subkey: Vec<u16> =
-                "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Serialize\0"
-                    .encode_utf16()
-                    .collect();
-            if RegOpenKeyExW(
-                HKEY_CURRENT_USER,
-                PCWSTR(subkey.as_ptr()),
-                None,
-                KEY_READ,
-                &mut key,
-            )
-            .is_ok()
-            {
-                let mut data = 0u32;
-                let mut data_len = 4u32;
-                let mut val_type = REG_DWORD;
-                let delay_name: Vec<u16> = "StartupDelayInMSec\0".encode_utf16().collect();
-                if RegQueryValueExW(
-                    key,
-                    PCWSTR(delay_name.as_ptr()),
-                    None,
-                    Some(&mut val_type),
-                    Some(&mut data as *mut u32 as *mut u8),
-                    Some(&mut data_len),
-                )
-                .is_ok()
-                {
-                    assert_eq!(data, 0, "StartupDelayInMSec must be 0");
-                }
-                let idle_name: Vec<u16> = "WaitForIdleState\0".encode_utf16().collect();
-                if RegQueryValueExW(
-                    key,
-                    PCWSTR(idle_name.as_ptr()),
-                    None,
-                    Some(&mut val_type),
-                    Some(&mut data as *mut u32 as *mut u8),
-                    Some(&mut data_len),
-                )
-                .is_ok()
-                {
-                    assert_eq!(data, 0, "WaitForIdleState must be 0");
-                }
-                let _ = RegCloseKey(key);
-            }
-
-            // Verify Floaty is at index 0 of the Run key.
-            //
-            // The promotion has nothing to do unless Floaty is in the key at all,
-            // which is true of a machine that has run the app and false of a clean
-            // CI runner. So put it there when it is missing — added last, so the
-            // call above has to do the moving — and take it back out afterwards, so
-            // the test leaves the machine exactly as it found it.
-            let run_subkey: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Run\0"
-                .encode_utf16()
-                .collect();
-            if RegOpenKeyExW(
-                HKEY_CURRENT_USER,
-                PCWSTR(run_subkey.as_ptr()),
-                None,
-                KEY_ALL_ACCESS,
-                &mut key,
-            )
-            .is_ok()
-            {
-                use windows::core::PWSTR;
-                use windows::Win32::System::Registry::{
-                    RegDeleteValueW, RegEnumValueW, RegSetValueExW, REG_SZ,
-                };
-
-                let floaty_name: Vec<u16> = "Floaty\0".encode_utf16().collect();
-                let present =
-                    RegQueryValueExW(key, PCWSTR(floaty_name.as_ptr()), None, None, None, None)
-                        .is_ok();
-
-                if !present {
-                    let exe = std::env::current_exe().unwrap_or_default();
-                    let command: Vec<u16> =
-                        format!("\"{}\"\0", exe.display()).encode_utf16().collect();
-                    let bytes: Vec<u8> = command.iter().flat_map(|w| w.to_le_bytes()).collect();
-                    let _ = RegSetValueExW(
-                        key,
-                        PCWSTR(floaty_name.as_ptr()),
-                        None,
-                        REG_SZ,
-                        Some(&bytes),
-                    );
-                    // the call under test again, now with something to promote
-                    prioritize_run_key_entry();
-                }
-
-                let mut name_buf = [0u16; 260];
-                let mut name_len = name_buf.len() as u32;
-                if RegEnumValueW(
-                    key,
-                    0,
-                    Some(PWSTR(name_buf.as_mut_ptr())),
-                    &mut name_len,
-                    None,
-                    None,
-                    None,
-                    None,
-                )
-                .is_ok()
-                {
-                    let first_name = String::from_utf16_lossy(&name_buf[..name_len as usize]);
-                    assert_eq!(
-                        first_name, "Floaty",
-                        "Floaty must be at index 0 of the Run key"
-                    );
-                } else {
-                    panic!("the Run key has no values to enumerate");
-                }
-
-                if !present {
-                    let _ = RegDeleteValueW(key, PCWSTR(floaty_name.as_ptr()));
-                }
-                let _ = RegCloseKey(key);
-            }
-
-            // Put the two Serialize values back exactly as they were — their old value, or
-            // no value at all — so the profile this test ran against is the profile it
-            // leaves behind. Same shape as the Floaty entry just above: touch only what the
-            // call under test needs, then take it back.
-            let mut key = HKEY::default();
-            if RegOpenKeyExW(
-                HKEY_CURRENT_USER,
-                PCWSTR(serialize.as_ptr()),
-                None,
-                KEY_ALL_ACCESS,
-                &mut key,
-            )
-            .is_ok()
-            {
-                restore_dword(key, "StartupDelayInMSec", prior_delay);
-                restore_dword(key, "WaitForIdleState", prior_idle);
-                let _ = RegCloseKey(key);
-            }
-        }
+        // Start-on-boot is delegated strictly to `tauri-plugin-autostart` and defaults to off
+        // so Floaty never mutates Explorer's global `Serialize` startup-delay key or other
+        // applications' Run entries.
+        let parsed: FloatSettings = serde_json::from_str("{}").unwrap();
+        assert!(!parsed.start_on_boot);
+        let round_trip: FloatSettings =
+            serde_json::from_str(&serde_json::to_string(&parsed).unwrap()).unwrap();
+        assert!(!round_trip.start_on_boot);
     }
     #[test]
     fn a_disk_op_reverses_what_the_action_did_to_the_files() {

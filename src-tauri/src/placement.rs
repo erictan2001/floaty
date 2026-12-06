@@ -36,11 +36,41 @@ pub(crate) fn checked_name(name: &str) -> Result<String, String> {
     if name.contains(['/', '\\']) {
         return Err("name cannot contain a path separator".into());
     }
-    if name.contains(['<', '>', ':', '"', '|', '?', '*']) {
+    if name.contains(['<', '>', ':', '"', '|', '?', '*']) || name.chars().any(|c| (c as u32) < 0x20)
+    {
         return Err("name contains a character windows does not allow".into());
     }
     if name.ends_with('.') || name.ends_with(' ') {
         return Err("name cannot end with a dot or a space".into());
+    }
+    let stem = name.split('.').next().unwrap_or(name);
+    let upper = stem.to_ascii_uppercase();
+    if matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    ) {
+        return Err("name is a reserved Windows device name".into());
     }
     Ok(name.to_string())
 }
@@ -49,11 +79,11 @@ pub(crate) fn checked_name(name: &str) -> Result<String, String> {
 /// scheme, so a name taken by Explorer and a name taken by a floatie resolve the same way.
 ///
 /// Naming only: what is done with the path is the caller's (a move, a copy, a shortcut).
-pub(crate) fn free_name(dir: &Path, name: impl AsRef<Path>) -> PathBuf {
+pub(crate) fn free_name(dir: &Path, name: impl AsRef<Path>) -> Result<PathBuf, String> {
     let name = name.as_ref();
     let candidate = dir.join(name);
     if !candidate.exists() {
-        return candidate;
+        return Ok(candidate);
     }
     let stem = name.file_stem().map(|s| s.to_string_lossy().into_owned());
     let ext = name.extension().map(|e| e.to_string_lossy().into_owned());
@@ -66,10 +96,13 @@ pub(crate) fn free_name(dir: &Path, name: impl AsRef<Path>) -> PathBuf {
         };
         let candidate = dir.join(next);
         if !candidate.exists() {
-            return candidate;
+            return Ok(candidate);
         }
     }
-    dir.join(name)
+    Err(format!(
+        "all 999 numbered variations of '{}' already exist",
+        name.to_string_lossy()
+    ))
 }
 
 /// Rename an item in place, and say where it ended up. The name is checked first, and a rename
@@ -123,7 +156,7 @@ pub(crate) fn place_into(from: &Path, dir: &Path, name: Option<&str>) -> Result<
     if !from.exists() {
         return Err(format!("{} no longer exists", from.display()));
     }
-    let dest = free_name(dir, &wanted);
+    let dest = free_name(dir, &wanted)?;
     if dest == from {
         return Ok(dest);
     }
@@ -140,7 +173,7 @@ pub(crate) fn create_new_folder(dir: &Path) -> Result<PathBuf, String> {
         return Err(format!("{} is not a directory", dir.display()));
     }
     for _ in 0..64 {
-        let candidate = free_name(dir, NEW_FOLDER_BASE);
+        let candidate = free_name(dir, NEW_FOLDER_BASE)?;
         match std::fs::create_dir(&candidate) {
             Ok(()) => return Ok(candidate),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -190,6 +223,11 @@ mod tests {
             "a?b",
             "a*b",
             "trailing.",
+            "nul",
+            "CON.txt",
+            "com1",
+            "LPT9.log",
+            "bad\x07name",
         ] {
             assert!(checked_name(bad).is_err(), "{bad:?} should be refused");
         }
@@ -200,15 +238,24 @@ mod tests {
     #[test]
     fn a_collision_gets_a_number_rather_than_overwriting() {
         let dir = scratch("numbers");
-        assert_eq!(free_name(&dir, "report.txt"), dir.join("report.txt"));
+        assert_eq!(
+            free_name(&dir, "report.txt").unwrap(),
+            dir.join("report.txt")
+        );
         std::fs::write(dir.join("report.txt"), b"first").unwrap();
-        assert_eq!(free_name(&dir, "report.txt"), dir.join("report (2).txt"));
+        assert_eq!(
+            free_name(&dir, "report.txt").unwrap(),
+            dir.join("report (2).txt")
+        );
         std::fs::write(dir.join("report (2).txt"), b"second").unwrap();
-        assert_eq!(free_name(&dir, "report.txt"), dir.join("report (3).txt"));
-        assert_eq!(free_name(&dir, "fresh.txt"), dir.join("fresh.txt"));
+        assert_eq!(
+            free_name(&dir, "report.txt").unwrap(),
+            dir.join("report (3).txt")
+        );
+        assert_eq!(free_name(&dir, "fresh.txt").unwrap(), dir.join("fresh.txt"));
         // no extension numbers the same way
         std::fs::write(dir.join("notes"), b"x").unwrap();
-        assert_eq!(free_name(&dir, "notes"), dir.join("notes (2)"));
+        assert_eq!(free_name(&dir, "notes").unwrap(), dir.join("notes (2)"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

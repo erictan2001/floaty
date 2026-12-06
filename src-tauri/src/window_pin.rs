@@ -160,6 +160,10 @@ pub(crate) mod desktop_pin {
         pub fn DefSubclassProc(hWnd: isize, uMsg: u32, wParam: usize, lParam: isize) -> isize;
         pub fn OpenInputDesktop(dwFlags: u32, fInherit: i32, dwDesiredAccess: u32) -> isize;
         pub fn SetThreadDesktop(hDesktop: isize) -> i32;
+        pub fn CloseDesktop(hDesktop: isize) -> i32;
+        pub fn IsWindow(hWnd: isize) -> i32;
+        pub fn CoInitializeEx(pvReserved: *mut std::ffi::c_void, dwCoInit: u32) -> i32;
+        pub fn CoUninitialize();
         pub fn CoCreateInstance(
             rclsid: *const u8,
             pUnkOuter: *mut std::ffi::c_void,
@@ -203,7 +207,23 @@ pub(crate) mod desktop_pin {
         }
     }
 
+    struct ComGuard(bool);
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+
+    fn init_com_apartment() -> ComGuard {
+        // S_OK = 0, S_FALSE = 1; RPC_E_CHANGED_MODE = 0x80010106 (-2147417850)
+        let hr = unsafe { CoInitializeEx(std::ptr::null_mut(), 0x2) };
+        ComGuard(hr == 0 || hr == 1)
+    }
+
     pub fn delete_taskbar_tab(hwnd: isize) {
+        let _com = init_com_apartment();
         unsafe {
             // CLSID_TaskbarList {56FDF342-FD6D-11d0-958A-006097C9A090}
             let clsid: [u8; 16] = [
@@ -227,8 +247,9 @@ pub(crate) mod desktop_pin {
             {
                 let tbl = ptr as *mut ITaskbarList;
                 let vtbl = &*(*tbl).lpVtbl;
-                let _ = (vtbl.HrInit)(ptr);
-                let _ = (vtbl.DeleteTab)(ptr, hwnd);
+                if (vtbl.HrInit)(ptr) >= 0 {
+                    let _ = (vtbl.DeleteTab)(ptr, hwnd);
+                }
                 let _ = (vtbl.Release)(ptr);
             }
         }
@@ -254,6 +275,7 @@ pub(crate) mod desktop_pin {
 
     /// The inverse of `delete_taskbar_tab`: put the window's taskbar button back.
     pub fn add_taskbar_tab(hwnd: isize) {
+        let _com = init_com_apartment();
         unsafe {
             // CLSID_TaskbarList {56FDF342-FD6D-11d0-958A-006097C9A090}
             let clsid: [u8; 16] = [
@@ -277,8 +299,9 @@ pub(crate) mod desktop_pin {
             {
                 let tbl = ptr as *mut ITaskbarList;
                 let vtbl = &*(*tbl).lpVtbl;
-                let _ = (vtbl.HrInit)(ptr);
-                let _ = (vtbl.AddTab)(ptr, hwnd);
+                if (vtbl.HrInit)(ptr) >= 0 {
+                    let _ = (vtbl.AddTab)(ptr, hwnd);
+                }
                 let _ = (vtbl.Release)(ptr);
             }
         }
@@ -340,7 +363,8 @@ pub(crate) mod desktop_pin {
         unsafe {
             let dt = OpenInputDesktop(0, 0, 0x01FF);
             if dt != 0 {
-                SetThreadDesktop(dt);
+                let _ = SetThreadDesktop(dt);
+                let _ = CloseDesktop(dt);
             }
         }
     }
@@ -489,8 +513,14 @@ pub(crate) mod desktop_pin {
             if msg == WM_SYSCOMMAND && (wparam & 0xFFF0) == SC_MINIMIZE {
                 return 0;
             }
-            // Strip SWP_HIDEWINDOW when Windows tries to hide windows on Win+D / Show Desktop
-            if msg == WM_WINDOWPOSCHANGING && lparam != 0 {
+            if msg == 0x0082
+            /* WM_NCDESTROY */
+            {
+                set_presence_hidden(hwnd, false);
+            }
+            // Strip SWP_HIDEWINDOW when Windows tries to hide windows on Win+D / Show Desktop,
+            // EXCEPT when presence intentionally hid the window for a fullscreen app.
+            if msg == WM_WINDOWPOSCHANGING && lparam != 0 && !is_presence_hidden(hwnd) {
                 let wp = &mut *(lparam as *mut WINDOWPOS);
                 if (wp.flags & SWP_HIDEWINDOW) != 0 {
                     wp.flags &= !SWP_HIDEWINDOW;
@@ -612,6 +642,7 @@ pub(crate) mod desktop_pin {
 
     fn remember_hwnd(label: &str, hwnd: isize) {
         if let Ok(mut guard) = OVERLAY_HWNDS.write() {
+            guard.retain(|(_, h)| *h != 0 && unsafe { IsWindow(*h) != 0 });
             match guard.iter_mut().find(|(l, _)| l == label) {
                 Some(slot) => slot.1 = hwnd,
                 None => guard.push((label.to_string(), hwnd)),
@@ -620,15 +651,20 @@ pub(crate) mod desktop_pin {
     }
 
     fn hwnd_for(label: &str) -> isize {
-        OVERLAY_HWNDS
+        let hwnd = OVERLAY_HWNDS
             .read()
             .ok()
             .and_then(|g| g.iter().find(|(l, _)| l == label).map(|(_, h)| *h))
-            .unwrap_or(0)
+            .unwrap_or(0);
+        if hwnd != 0 && unsafe { IsWindow(hwnd) == 0 } {
+            0
+        } else {
+            hwnd
+        }
     }
 
     pub fn apply_hit_regions(hwnd: isize, rects: &[HitRect]) {
-        if hwnd == 0 {
+        if hwnd == 0 || unsafe { IsWindow(hwnd) == 0 } {
             return;
         }
         unsafe {
@@ -636,7 +672,9 @@ pub(crate) mod desktop_pin {
             if valid.is_empty() {
                 // An empty region excludes the entire window from receiving clicks
                 let empty = CreateRectRgn(0, 0, 0, 0);
-                SetWindowRgn(hwnd, empty, 0);
+                if empty != 0 && SetWindowRgn(hwnd, empty, 0) == 0 {
+                    let _ = DeleteObject(empty);
+                }
                 return;
             }
 
@@ -648,14 +686,10 @@ pub(crate) mod desktop_pin {
                 DeleteObject(item);
             }
 
-            // SetWindowRgn transfers ownership of `combined` to the operating system.
-            // bRedraw must be 1: the strip newly added to the region still holds
-            // stale (transparent) pixels, and Chromium only repaints damage it
-            // knows about — a widget whose pixels were clipped away before the
-            // region included them would stay invisible until something else
-            // damaged it. Client redraws are safe here: the subclass suppresses
-            // WM_NCCALCSIZE / WM_NCPAINT and swallows WM_ERASEBKGND.
-            SetWindowRgn(hwnd, combined, 1);
+            if combined != 0 && SetWindowRgn(hwnd, combined, 1) == 0 {
+                let _ = DeleteObject(combined);
+                return;
+            }
             InvalidateRect(hwnd, std::ptr::null(), 0);
         }
     }
@@ -688,19 +722,6 @@ pub(crate) mod desktop_pin {
         }
     }
 
-    pub fn cleanup_hook() {}
-
-    /// Put a window in front of *everything*, other topmost windows included.
-    ///
-    /// `WS_EX_TOPMOST` is not exclusive: every topmost window keeps the flag, and
-    /// the band is ordered by whoever raised (or was activated) last. A remote
-    /// desktop window that puts itself on top therefore covers a window that is
-    /// also topmost — measured: RustDesk's session window one slot above the
-    /// pinned layer. Re-asserting the position is what "always on top" means in
-    /// practice, and it is what desktop "keep on top" utilities do.
-    ///
-    /// `SWP_NOACTIVATE` is the point of the flags: the z-order changes, the
-    /// focus does not — the user keeps typing where they were typing.
     pub fn raise_above_everything(hwnd: isize) {
         if hwnd == 0 {
             return;
@@ -747,10 +768,38 @@ pub(crate) mod desktop_pin {
     /// `show()` uses, and that activation is what put the bottom overlay back on
     /// top after a fullscreen app closed. A bottom overlay also returns to its
     /// band; the top layer is already there.
+    /// HWNDs intentionally hidden by presence for a fullscreen app so `WM_WINDOWPOSCHANGING`
+    /// only strips `SWP_HIDEWINDOW` for Show Desktop / minimize-all, never for presence.
+    static PRESENCE_HIDDEN: std::sync::LazyLock<
+        std::sync::Mutex<std::collections::HashSet<isize>>,
+    > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+
+    pub fn set_presence_hidden(hwnd: isize, hidden: bool) {
+        if hwnd == 0 {
+            return;
+        }
+        if let Ok(mut guard) = PRESENCE_HIDDEN.lock() {
+            guard.retain(|&h| unsafe { IsWindow(h) != 0 });
+            if hidden {
+                guard.insert(hwnd);
+            } else {
+                guard.remove(&hwnd);
+            }
+        }
+    }
+
+    fn is_presence_hidden(hwnd: isize) -> bool {
+        PRESENCE_HIDDEN
+            .lock()
+            .ok()
+            .is_some_and(|guard| guard.contains(&hwnd))
+    }
+
     pub fn show_without_activating(hwnd: isize, bottom: bool) {
         if hwnd == 0 {
             return;
         }
+        set_presence_hidden(hwnd, false);
         unsafe {
             ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         }
@@ -768,6 +817,7 @@ pub(crate) mod desktop_pin {
         if hwnd == 0 {
             return;
         }
+        set_presence_hidden(hwnd, true);
         unsafe {
             ShowWindow(hwnd, SW_HIDE);
         }

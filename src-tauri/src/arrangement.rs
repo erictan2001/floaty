@@ -28,6 +28,9 @@ use tauri::{AppHandle, Emitter};
 /// webview, the window manager and the disk.
 pub fn display_arrangement_changed() {
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if !OVERLAYS_READY.load(std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
     let now = elapsed_ms();
     let previous = LAST.swap(now, std::sync::atomic::Ordering::SeqCst);
     // Every top-level window gets the message — five of ours means five threads — and
@@ -103,7 +106,9 @@ pub(crate) fn settled_arrangement(
 /// person sees is the shape that is still there a few seconds later.
 pub(crate) fn start_arrangement_watch() {
     std::thread::spawn(|| loop {
-        std::thread::sleep(std::time::Duration::from_millis(500));
+        if wait_or_shutdown(std::time::Duration::from_millis(500)) {
+            break;
+        }
         let Some(app) = shared_app() else { continue };
         let due = match PENDING_ARRANGEMENT.lock() {
             Ok(mut pending) => {
@@ -149,7 +154,7 @@ pub(crate) fn reconcile_desktop(app: &AppHandle) -> Vec<String> {
 /// which is the point, because until it is done an overlay is the wrong size and every
 /// floatie inside it is drawn in the wrong place.
 fn fit_desktop(app: &AppHandle) -> screens::Rect {
-    if let Err(e) = spawn_overlay_windows(app) {
+    if let Err(e) = spawn_overlays_on_main(app) {
         log_line(app, &format!("monitors: could not build the overlays: {e}"));
     }
     fit_overlay_to_monitor(app);

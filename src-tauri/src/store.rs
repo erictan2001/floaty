@@ -217,18 +217,39 @@ pub(crate) fn icons_dir(app: &AppHandle) -> std::path::PathBuf {
 /// used to race on the same `.tmp` file, and the loser could delete the winner's
 /// file. Returns false when the caller must keep the change dirty and retry.
 pub(crate) fn write_text_atomic(path: &std::path::Path, text: &str) -> bool {
+    use std::io::Write as _;
+
     static WRITE_LOCK: Mutex<()> = Mutex::new(());
     let _guard = WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let tmp = path.with_extension("tmp");
-    if fs::write(&tmp, text).is_err() {
+    let wrote = (|| -> std::io::Result<()> {
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(text.as_bytes())?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if wrote.is_err() {
         let _ = fs::remove_file(&tmp);
         return false;
     }
-    if fs::rename(&tmp, path).is_err() {
-        let _ = fs::remove_file(&tmp);
-        return false;
+    for attempt in 0..5 {
+        match fs::rename(&tmp, path) {
+            Ok(()) => return true,
+            Err(err)
+                if attempt < 4
+                    && (err.raw_os_error() == Some(32)
+                        || err.kind() == std::io::ErrorKind::PermissionDenied) =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(_) => {
+                let _ = fs::remove_file(&tmp);
+                return false;
+            }
+        }
     }
-    true
+    let _ = fs::remove_file(&tmp);
+    false
 }
 
 /// Seconds between backup rotations while the app is running.
@@ -286,7 +307,9 @@ pub(crate) fn persist() {
     static WRITER: std::sync::OnceLock<()> = std::sync::OnceLock::new();
     WRITER.get_or_init(|| {
         std::thread::spawn(|| loop {
-            std::thread::sleep(std::time::Duration::from_millis(300));
+            if wait_or_shutdown(std::time::Duration::from_millis(300)) {
+                break;
+            }
             if !STORE_DIRTY.swap(false, std::sync::atomic::Ordering::SeqCst) {
                 continue;
             }
