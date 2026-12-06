@@ -4,3 +4,6 @@ target
 src-tauri/target
 src-tauri/gen
 package-lock.json
+public/live2d
+public/live2d.min.js
+public/live2dcubismcore.min.js

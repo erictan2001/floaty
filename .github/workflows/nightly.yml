@@ -210,7 +210,7 @@ jobs:
     # `!= 'false'` and not `== 'true'`: a *skipped* `fresh` (the gate does not run on a manual
     # dispatch) leaves the output empty rather than 'false', and an empty must not read as an
     # already-run commit — that would silently make `workflow_dispatch` do nothing at all.
-    if: needs.fresh.outputs.fresh != 'false'
+    if: "!cancelled() && (github.event_name != 'schedule' || (needs.fresh.result == 'success' && needs.fresh.outputs.fresh != 'false'))"
     runs-on: windows-latest
     timeout-minutes: 90
 
@@ -387,7 +387,7 @@ jobs:
   # no release is created.
   installer:
     needs: fresh
-    if: needs.fresh.outputs.fresh != 'false'
+    if: "!cancelled() && (github.event_name != 'schedule' || (needs.fresh.result == 'success' && needs.fresh.outputs.fresh != 'false'))"
     runs-on: windows-latest
     timeout-minutes: 90
 
@@ -471,22 +471,17 @@ jobs:
       # It checks the config and the artifacts, which is all this job can honestly claim.
       - name: the bundle is one the updater could actually verify
         shell: bash
-        env:
-          TAG: v$(node -p "require('./src-tauri/tauri.conf.json').version")
         run: |
+          VERSION=$(node -p "require('./src-tauri/tauri.conf.json').version")
+          TAG="v${VERSION}"
           # Commas, because that is what the guard splits its `--artifacts` on: a newline-
-          # separated list reaches it as one long path and every check then then fail on an
+          # separated list reaches it as one long path and every check then fails on an
           # artifact that does not exist.
           #
-          # Filtered to this version's own bundles. A stale `Floaty_0.1.0_x64-setup.exe` left
-          # in `target/` by an earlier build would otherwise be checked against a version it is
-          # not, and the guard's answer would be about a bundle nobody is going to ship. Both
-          # halves of the filter are needed: the version for the installer and the archive,
-          # and `*.sig` on its own because the signature is named for the artifact beside it
-          # rather than for the version.
+          # Filtered to this version's own bundles and signatures (`*_${VERSION}*.sig`).
           artifacts=$(find src-tauri/target -type f -path '*bundle/nsis/*' \
-                        \( -name "*_$(echo "$TAG" | tr -d v)*.exe" \
-                         -o -name "*_$(echo "$TAG" | tr -d v)*.nsis.zip" \
-                         -o -name '*.sig' \) | sort | paste -sd, -)
+                        \( -name "*_${VERSION}*.exe" \
+                         -o -name "*_${VERSION}*.nsis.zip" \
+                         -o -name "*_${VERSION}*.sig" \) | sort | paste -sd, -)
           echo "artifacts: $artifacts"
           node scripts/verify-updater-feed.mjs --tag "$TAG" --artifacts "$artifacts"

@@ -19,11 +19,17 @@ function read(path) {
   return readFileSync(join(root, path), "utf8");
 }
 
+const packageLock = JSON.parse(read("package-lock.json"));
 const versions = {
   "package.json": JSON.parse(read("package.json")).version,
+  "package-lock.json (root)": packageLock.version,
+  "package-lock.json (packages[''])": packageLock.packages?.[""]?.version,
   "src-tauri/tauri.conf.json": JSON.parse(read(join("src-tauri", "tauri.conf.json"))).version,
   "src-tauri/Cargo.toml": read(join("src-tauri", "Cargo.toml")).match(
     /^\[package\][\s\S]*?^version\s*=\s*"([^"]+)"/m,
+  )?.[1],
+  "src-tauri/Cargo.lock": read(join("src-tauri", "Cargo.lock")).match(
+    /^\[\[package\]\]\r?\nname = "floaty"\r?\nversion = "([^"]+)"/m,
   )?.[1],
 };
 

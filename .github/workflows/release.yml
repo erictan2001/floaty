@@ -181,21 +181,24 @@ jobs:
           echo "version: \`$version\` (from $TAG)" >> "$GITHUB_STEP_SUMMARY"
 
       # The same guards the build runs.
-      - name: check plugins and types
+      - name: check plugins, version, formatting, types, and unit tests
         run: |
           npm run check:plugins
+          npm run check:examples
+          npm run check:version
+          npm run format:check
           npx tsc --noEmit
+          npm test
 
       # Before anything Rust-shaped: `generate_context!` reads `frontendDist` at
       # compile time and panics when it is missing.
       - name: build the frontend (the Rust side needs dist/)
         run: npm run build
 
-      # A tag whose tests fail gets no release. Each leg runs the tests natively — the
-      # ARM64 runner links and runs an aarch64 test binary, the x64 runner an x64 one —
-      # which is why this is no longer gated on the target.
-      - name: rust tests
-        run: cargo test --manifest-path src-tauri/Cargo.toml
+      - name: rust lint and tests
+        run: |
+          cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+          cargo test --manifest-path src-tauri/Cargo.toml
 
       - name: build, sign and attach to the draft release
         id: build

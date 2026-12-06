@@ -38,6 +38,33 @@ if (next !== cargo) {
   edited.push(cargoFile);
 }
 
+const lockJsonFile = "package-lock.json";
+const lockJson = JSON.parse(readFileSync(lockJsonFile, "utf8"));
+let lockJsonChanged = false;
+if (lockJson.version !== version) {
+  lockJson.version = version;
+  lockJsonChanged = true;
+}
+if (lockJson.packages?.[""] && lockJson.packages[""].version !== version) {
+  lockJson.packages[""].version = version;
+  lockJsonChanged = true;
+}
+if (lockJsonChanged) {
+  writeFileSync(lockJsonFile, `${JSON.stringify(lockJson, null, 2)}\n`);
+  edited.push(lockJsonFile);
+}
+
+const cargoLockFile = "src-tauri/Cargo.lock";
+const cargoLock = readFileSync(cargoLockFile, "utf8");
+const nextCargoLock = cargoLock.replace(
+  /(^\[\[package\]\]\r?\nname = "floaty"\r?\nversion = ")[^"]+(")/m,
+  `$1${version}$2`,
+);
+if (nextCargoLock !== cargoLock) {
+  writeFileSync(cargoLockFile, nextCargoLock);
+  edited.push(cargoLockFile);
+}
+
 console.log(
   edited.length
     ? `set-version: ${version} written to ${edited.join(", ")}`
