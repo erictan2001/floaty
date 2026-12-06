@@ -48,7 +48,7 @@ pub(crate) fn floaty_drag_to(id: String, x: f64, y: f64, app: AppHandle) -> Drag
         index: owner,
         x: x.round(),
         y: y.round(),
-        screen: owner.map(|i| list[i].name.clone()),
+        screen: owner.and_then(|i| list.get(i).map(|s| s.name.clone())),
     }
 }
 

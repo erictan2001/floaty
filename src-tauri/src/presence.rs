@@ -207,7 +207,8 @@ pub fn observe(own: &[isize]) -> Observations {
     use windows::Win32::System::SystemInformation::GetTickCount;
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetClassNameW, GetForegroundWindow, GetWindowRect, IsWindowVisible,
+        GetClassNameW, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId,
+        IsWindowVisible,
     };
 
     unsafe {
@@ -231,6 +232,8 @@ pub fn observe(own: &[isize]) -> Observations {
                 let mut class = [0u16; 256];
                 let len = GetClassNameW(hwnd, &mut class);
                 let class = String::from_utf16_lossy(&class[..len.max(0) as usize]);
+                let mut fg_pid = 0u32;
+                let _ = GetWindowThreadProcessId(hwnd, Some(&mut fg_pid));
                 foreground = Some(Foreground {
                     rect: Rect::new(
                         rect.left as f64,
@@ -240,7 +243,7 @@ pub fn observe(own: &[isize]) -> Observations {
                     ),
                     shell: is_shell_class(&class),
                     ours: own.contains(&(hwnd.0 as isize))
-                        || class.eq_ignore_ascii_case("Tauri Window"),
+                        || (fg_pid != 0 && fg_pid == std::process::id()),
                 });
             }
         }

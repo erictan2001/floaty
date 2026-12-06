@@ -321,6 +321,10 @@ pub fn sweep(referenced: &HashSet<PathBuf>) -> (usize, u64) {
     let Ok(entries) = std::fs::read_dir(&dir) else {
         return (0, 0);
     };
+    let norm_refs: HashSet<String> = referenced
+        .iter()
+        .map(|p| crate::asset_scope::path_key(&p.to_string_lossy()))
+        .collect();
     let mut removed = 0;
     let mut freed = 0u64;
     for entry in entries.filter_map(|e| e.ok()) {
@@ -334,7 +338,7 @@ pub fn sweep(referenced: &HashSet<PathBuf>) -> (usize, u64) {
             }
             _ => continue,
         }
-        if referenced.contains(&path) {
+        if norm_refs.contains(&crate::asset_scope::path_key(&path.to_string_lossy())) {
             continue;
         }
         if let Ok(meta) = entry.metadata() {

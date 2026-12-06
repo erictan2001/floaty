@@ -171,8 +171,9 @@ pub fn show(app: &AppHandle) -> tauri::Result<()> {
     // go and fetch.
     if let Some((x, y)) = cursor_monitor_spot(app, WIDTH, HEIGHT) {
         let _ = window.set_position(tauri::LogicalPosition::new(x, y));
+    } else {
+        let _ = window.center();
     }
-    let _ = window.center();
     let _ = window.show();
     let _ = window.set_focus();
     // The page clears its query and refocuses the input on this: reopening a
@@ -223,10 +224,9 @@ fn cursor_monitor_spot(app: &AppHandle, w: f64, h: f64) -> Option<(f64, f64)> {
             && cursor.x < s.physical.x + s.physical.w
             && cursor.y < s.physical.y + s.physical.h
     })?;
-    let local_x = (cursor.x - on.physical.x) / on.scale;
-    let (vx, _) = on.to_virtual(local_x, 0.0);
     // centred horizontally on the pointer's screen, a third of the way down it
-    let left = vx.clamp(on.logical.x, (on.logical.right() - w).max(on.logical.x));
+    let _ = on;
+    let left = on.logical.x + ((on.logical.w - w) / 2.0).max(0.0);
     let top = on.logical.y + (on.logical.h - h) / 3.0;
     Some((left.round(), top.round()))
 }

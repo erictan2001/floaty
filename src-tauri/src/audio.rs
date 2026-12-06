@@ -12,6 +12,7 @@
 //! has been silent for a moment so the widget can stop drawing entirely.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter};
 
 /// Published spectrum size (log-spaced bands).
@@ -26,9 +27,28 @@ const HIGH_HZ: f32 = 15_000.0;
 /// Below this RMS the endpoint counts as silent.
 const SILENCE_RMS: f32 = 2.0e-4;
 
-static CLIENTS: AtomicU32 = AtomicU32::new(0);
-static RUNNING: AtomicBool = AtomicBool::new(false);
+#[derive(Default)]
+struct CaptureLifecycle {
+    clients: usize,
+    running: bool,
+    stop: Option<Arc<AtomicBool>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+static STATE: Mutex<CaptureLifecycle> = Mutex::new(CaptureLifecycle {
+    clients: 0,
+    running: false,
+    stop: None,
+    thread: None,
+});
 static FPS: AtomicU32 = AtomicU32::new(30);
+static PAUSED: AtomicBool = AtomicBool::new(false);
+
+/// Orthogonal Presence pause: stops emitting levels when hidden/quiet without
+/// corrupting widget client reference counts.
+pub(crate) fn set_paused(paused: bool) {
+    PAUSED.store(paused, Ordering::Relaxed);
+}
 
 #[derive(Clone, serde::Serialize)]
 pub struct AudioLevels {
@@ -45,44 +65,51 @@ pub fn start(app: &AppHandle, fps: Option<u32>) {
     if let Some(f) = fps {
         FPS.store(f.clamp(5, 60), Ordering::Relaxed);
     }
-    CLIENTS.fetch_add(1, Ordering::SeqCst);
-    spawn(app);
+    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    state.clients += 1;
+    spawn_locked(app, &mut state);
 }
 
-/// Start the worker if it is not already up. Does not take a client: the
-/// caller already holds one.
-fn spawn(app: &AppHandle) {
-    if RUNNING.swap(true, Ordering::SeqCst) {
-        return; // a capture thread is already up
+fn spawn_locked(app: &AppHandle, state: &mut CaptureLifecycle) {
+    if state.running || state.clients == 0 {
+        return;
     }
+    if let Some(prev) = state.thread.take() {
+        drop(prev);
+    }
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    state.stop = Some(stop_flag.clone());
+    state.running = true;
     let app = app.clone();
-    std::thread::spawn(move || {
-        if let Err(e) = capture_loop(&app) {
+    state.thread = Some(std::thread::spawn(move || {
+        if let Err(e) = capture_loop(&app, &stop_flag) {
             crate::log_line(&app, &format!("[audio] capture stopped: {e}"));
         }
-        RUNNING.store(false, Ordering::SeqCst);
-    });
+        let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        s.running = false;
+        s.stop = None;
+    }));
 }
 
 /// Release one client's claim; capture stops once nobody is listening.
 pub fn stop() {
-    let prev = CLIENTS.fetch_sub(1, Ordering::SeqCst);
-    if prev <= 1 {
-        // never underflow if stop() is called more often than start()
-        CLIENTS.store(0, Ordering::SeqCst);
+    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    state.clients = state.clients.saturating_sub(1);
+    if state.clients == 0 {
+        if let Some(flag) = &state.stop {
+            flag.store(true, Ordering::SeqCst);
+        }
     }
 }
 
 /// Bring the capture back if its thread died in the sleep, without touching the
 /// ref-count: only revives when a visualizer is still watching.
 pub fn ensure_running(app: &AppHandle, fps: Option<u32>) {
-    if RUNNING.load(Ordering::SeqCst) || CLIENTS.load(Ordering::SeqCst) == 0 {
-        return;
-    }
     if let Some(f) = fps {
         FPS.store(f.clamp(5, 60), Ordering::Relaxed);
     }
-    spawn(app);
+    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    spawn_locked(app, &mut state);
 }
 
 pub fn set_fps(fps: u32) {
@@ -91,10 +118,45 @@ pub fn set_fps(fps: u32) {
 
 /// True while the capture thread holds an audio client.
 pub fn is_running() -> bool {
-    RUNNING.load(Ordering::SeqCst)
+    STATE.lock().unwrap_or_else(|e| e.into_inner()).running
 }
 
 // ---------------------------------------------------------------- capture ---
+
+#[cfg(windows)]
+struct ComGuard(bool);
+
+#[cfg(windows)]
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { windows::Win32::System::Com::CoUninitialize() };
+        }
+    }
+}
+
+#[cfg(windows)]
+fn com_init_mta() -> ComGuard {
+    use windows::Win32::Foundation::{RPC_E_CHANGED_MODE, S_FALSE, S_OK};
+    use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+    let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    let _ = RPC_E_CHANGED_MODE;
+    ComGuard(hr == S_OK || hr == S_FALSE)
+}
+
+#[cfg(windows)]
+struct HandleGuard(windows::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+impl Drop for HandleGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = windows::Win32::Foundation::CloseHandle(self.0);
+            }
+        }
+    }
+}
 
 #[cfg(windows)]
 unsafe fn init_wasapi_capture() -> Result<
@@ -102,18 +164,19 @@ unsafe fn init_wasapi_capture() -> Result<
         windows::Win32::Media::Audio::IAudioClient,
         windows::Win32::Media::Audio::IAudioCaptureClient,
         AudioFormat,
+        Option<HandleGuard>,
     ),
     String,
 > {
+    use windows::core::PCWSTR;
     use windows::Win32::Media::Audio::{
         eConsole, eRender, IAudioCaptureClient, IAudioClient, IMMDeviceEnumerator,
-        MMDeviceEnumerator, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK,
+        MMDeviceEnumerator, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+        AUDCLNT_STREAMFLAGS_LOOPBACK,
     };
-    use windows::Win32::System::Com::{
-        CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_ALL, COINIT_MULTITHREADED,
-    };
+    use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_ALL};
+    use windows::Win32::System::Threading::CreateEventW;
 
-    let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
         .map_err(|e| format!("MMDeviceEnumerator: {e}"))?;
     let device = enumerator
@@ -128,15 +191,56 @@ unsafe fn init_wasapi_capture() -> Result<
     if fmt_ptr.is_null() {
         return Err("GetMixFormat returned null".into());
     }
-    let fmt = AudioFormat::parse(&*fmt_ptr);
-    let res = client.Initialize(
-        AUDCLNT_SHAREMODE_SHARED,
-        AUDCLNT_STREAMFLAGS_LOOPBACK,
-        0,
-        0,
-        fmt_ptr,
-        None,
-    );
+    let fmt = AudioFormat::parse(fmt_ptr);
+
+    let event = CreateEventW(None, false, false, PCWSTR::null()).ok();
+    let (res, event_guard) = if let Some(ev) = event {
+        let r = client.Initialize(
+            AUDCLNT_SHAREMODE_SHARED,
+            AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+            0,
+            0,
+            fmt_ptr,
+            None,
+        );
+        if r.is_ok() && client.SetEventHandle(ev).is_ok() {
+            (Ok(()), Some(HandleGuard(ev)))
+        } else {
+            drop(HandleGuard(ev));
+            // Re-activate client cleanly if fallback needed
+            let client2: IAudioClient = device
+                .Activate(CLSCTX_ALL, None)
+                .map_err(|e| format!("activate IAudioClient: {e}"))?;
+            let r2 = client2.Initialize(
+                AUDCLNT_SHAREMODE_SHARED,
+                AUDCLNT_STREAMFLAGS_LOOPBACK,
+                0,
+                0,
+                fmt_ptr,
+                None,
+            );
+            CoTaskMemFree(Some(fmt_ptr as *const _));
+            let fmt = fmt.ok_or_else(|| "unsupported mix format".to_string())?;
+            r2.map_err(|e| format!("Initialize(loopback): {e}"))?;
+            let capture: IAudioCaptureClient = client2
+                .GetService()
+                .map_err(|e| format!("GetService(IAudioCaptureClient): {e}"))?;
+            client2.Start().map_err(|e| format!("Start: {e}"))?;
+            return Ok((client2, capture, fmt, None));
+        }
+    } else {
+        (
+            client.Initialize(
+                AUDCLNT_SHAREMODE_SHARED,
+                AUDCLNT_STREAMFLAGS_LOOPBACK,
+                0,
+                0,
+                fmt_ptr,
+                None,
+            ),
+            None,
+        )
+    };
     CoTaskMemFree(Some(fmt_ptr as *const _));
     let fmt = fmt.ok_or_else(|| "unsupported mix format".to_string())?;
     res.map_err(|e| format!("Initialize(loopback): {e}"))?;
@@ -144,7 +248,7 @@ unsafe fn init_wasapi_capture() -> Result<
         .GetService()
         .map_err(|e| format!("GetService(IAudioCaptureClient): {e}"))?;
     client.Start().map_err(|e| format!("Start: {e}"))?;
-    Ok((client, capture, fmt))
+    Ok((client, capture, fmt, event_guard))
 }
 
 #[cfg(windows)]
@@ -170,7 +274,9 @@ unsafe fn drain_audio_packets(
         let silent_packet = flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0;
         let bytes = fmt.bytes_for(frames as usize);
         scratch.resize(bytes, 0);
-        if !silent_packet && !data.is_null() {
+        if silent_packet || data.is_null() {
+            scratch[..bytes].fill(0);
+        } else {
             std::ptr::copy_nonoverlapping(data, scratch.as_mut_ptr(), bytes);
             got_audio = true;
         }
@@ -200,19 +306,11 @@ fn process_fft_windows(window: &mut Vec<f32>, fft: &mut Fft, bands: &mut [f32]) 
 }
 
 #[cfg(windows)]
-fn capture_loop(app: &AppHandle) -> Result<(), String> {
-    let (client, capture, fmt) = unsafe { init_wasapi_capture()? };
+fn capture_loop(app: &AppHandle, stop_flag: &AtomicBool) -> Result<(), String> {
+    use windows::Win32::System::Threading::WaitForSingleObject;
 
-    crate::log_line(
-        app,
-        &format!(
-            "[audio] loopback capture started: {}Hz {}ch {}bit float={}",
-            fmt.rate, fmt.channels, fmt.bits, fmt.is_float
-        ),
-    );
-
+    let _com = com_init_mta();
     let mut fft = Fft::new(FFT_N);
-    fft.ensure_edges(fmt.rate); // band edges depend on the device sample rate
     let mut window: Vec<f32> = Vec::with_capacity(FFT_N * 2);
     let mut bands = vec![0.0f32; BANDS];
     let mut level = 0.0f32;
@@ -220,78 +318,128 @@ fn capture_loop(app: &AppHandle) -> Result<(), String> {
     let mut silent_since = std::time::Instant::now();
     let mut last_emit = std::time::Instant::now();
     let mut scratch: Vec<u8> = Vec::new();
+    let mut started_once = false;
 
-    while CLIENTS.load(Ordering::SeqCst) > 0 {
-        let packet_frames: u32 = match unsafe { capture.GetNextPacketSize() } {
-            Ok(n) => n,
+    while !stop_flag.load(Ordering::SeqCst) {
+        let (client, capture, fmt, event_guard) = match unsafe { init_wasapi_capture() } {
+            Ok(v) => v,
             Err(e) => {
-                crate::log_line(app, &format!("[audio] GetNextPacketSize failed: {e}"));
-                silent = true;
-                std::thread::sleep(std::time::Duration::from_millis(200));
-                0
-            }
-        };
-
-        let drained = unsafe {
-            drain_audio_packets(&capture, &fmt, packet_frames, &mut scratch, &mut window)
-        };
-        let (rms, analyzed) = process_fft_windows(&mut window, &mut fft, &mut bands);
-        let got_audio = drained || analyzed;
-
-        // fast attack / slow release keeps the bars lively but not jittery
-        level = if rms > level {
-            rms
-        } else {
-            level * 0.82 + rms * 0.18
-        };
-        let quiet = !got_audio || rms < SILENCE_RMS;
-        if quiet {
-            if !silent && silent_since.elapsed().as_millis() > 400 {
-                silent = true;
-            }
-            if silent {
-                for b in bands.iter_mut() {
-                    *b *= 0.92;
+                if !started_once {
+                    return Err(e);
                 }
-                level *= 0.92;
+                crate::log_line(app, &format!("[audio] re-opening render endpoint: {e}"));
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                continue;
             }
-        } else {
-            // audio came back: start counting how long we have been audible again
-            silent = false;
-            silent_since = std::time::Instant::now();
-        }
-
-        let target_fps = if silent {
-            SILENT_FPS
-        } else {
-            FPS.load(Ordering::Relaxed).max(5)
         };
-        if last_emit.elapsed().as_millis() as u32 * target_fps >= 1000 {
-            last_emit = std::time::Instant::now();
-            let _ = app.emit(
-                "floaty-audio-levels",
-                AudioLevels {
-                    bands: bands.clone(),
-                    level: level.min(1.0),
-                    silent,
-                },
-            );
+        started_once = true;
+        fft.edges.clear();
+        fft.ensure_edges(fmt.rate);
+        window.clear();
+        crate::log_line(
+            app,
+            &format!(
+                "[audio] loopback capture started: {}Hz {}ch {}bit float={} event={}",
+                fmt.rate,
+                fmt.channels,
+                fmt.bits,
+                fmt.is_float,
+                event_guard.is_some()
+            ),
+        );
+
+        let mut invalidated = false;
+        while !stop_flag.load(Ordering::SeqCst) {
+            if PAUSED.load(Ordering::Relaxed) {
+                std::thread::sleep(std::time::Duration::from_millis(80));
+                continue;
+            }
+            if let Some(ref ev) = event_guard {
+                unsafe {
+                    let _ = WaitForSingleObject(ev.0, 50);
+                }
+            }
+            let packet_frames: u32 = match unsafe { capture.GetNextPacketSize() } {
+                Ok(n) => n,
+                Err(e) => {
+                    crate::log_line(
+                        app,
+                        &format!("[audio] endpoint lost ({e}); re-acquiring default device"),
+                    );
+                    invalidated = true;
+                    break;
+                }
+            };
+
+            let drained = unsafe {
+                drain_audio_packets(&capture, &fmt, packet_frames, &mut scratch, &mut window)
+            };
+            let (rms, analyzed) = process_fft_windows(&mut window, &mut fft, &mut bands);
+            let got_audio = drained || analyzed;
+
+            level = if rms > level {
+                rms
+            } else {
+                level * 0.82 + rms * 0.18
+            };
+            let quiet = !got_audio || rms < SILENCE_RMS;
+            if quiet {
+                if !silent && silent_since.elapsed().as_millis() > 400 {
+                    silent = true;
+                }
+                if silent {
+                    for b in bands.iter_mut() {
+                        *b *= 0.92;
+                    }
+                    level *= 0.92;
+                }
+            } else {
+                silent = false;
+                silent_since = std::time::Instant::now();
+            }
+
+            let target_fps = if silent {
+                SILENT_FPS
+            } else {
+                FPS.load(Ordering::Relaxed).max(5)
+            };
+            if last_emit.elapsed().as_millis() as u32 * target_fps >= 1000 {
+                last_emit = std::time::Instant::now();
+                let _ = app.emit(
+                    "floaty-audio-levels",
+                    AudioLevels {
+                        bands: bands.clone(),
+                        level: level.min(1.0),
+                        silent,
+                    },
+                );
+            }
+
+            if event_guard.is_none() {
+                std::thread::sleep(std::time::Duration::from_millis(if got_audio {
+                    12
+                } else {
+                    40
+                }));
+            }
         }
 
-        if !got_audio {
-            std::thread::sleep(std::time::Duration::from_millis(4));
+        unsafe {
+            let _ = client.Stop();
         }
+        if invalidated && !stop_flag.load(Ordering::SeqCst) {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            continue;
+        }
+        break;
     }
 
-    unsafe {
-        let _ = client.Stop();
-    }
     crate::log_line(app, "[audio] loopback capture stopped");
     Ok(())
 }
 
 #[cfg(not(windows))]
-fn capture_loop(_app: &AppHandle) -> Result<(), String> {
+fn capture_loop(_app: &AppHandle, _stop_flag: &AtomicBool) -> Result<(), String> {
     Err("audio capture is windows-only".into())
 }
 
@@ -308,22 +456,35 @@ struct AudioFormat {
 
 #[cfg(windows)]
 impl AudioFormat {
-    fn parse(f: &windows::Win32::Media::Audio::WAVEFORMATEX) -> Option<Self> {
+    /// Parse a WASAPI `WAVEFORMATEX` / `WAVEFORMATEXTENSIBLE` pointer without
+    /// violating reference provenance or reading past `cbSize`.
+    unsafe fn parse(ptr: *const windows::Win32::Media::Audio::WAVEFORMATEX) -> Option<Self> {
+        use windows::Win32::Media::Audio::WAVEFORMATEXTENSIBLE;
         const WAVE_FORMAT_PCM: u16 = 1;
         const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
         const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
-        // KSDATAFORMAT_SUBTYPE_IEEE_FLOAT
-        const SUBTYPE_FLOAT: [u8; 16] = [
-            0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38,
-            0x9B, 0x71,
-        ];
+        // KSDATAFORMAT_SUBTYPE_IEEE_FLOAT = {00000003-0000-0010-8000-00aa00389b71}
+        const SUBTYPE_FLOAT_DATA1: u32 = 0x0000_0003;
+        const SUBTYPE_FLOAT_DATA2: u16 = 0x0000;
+        const SUBTYPE_FLOAT_DATA3: u16 = 0x0010;
+        const SUBTYPE_FLOAT_DATA4: [u8; 8] = [0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71];
+
+        if ptr.is_null() {
+            return None;
+        }
+        let f = std::ptr::read_unaligned(ptr);
         let is_float = match f.wFormatTag {
             WAVE_FORMAT_IEEE_FLOAT => true,
             WAVE_FORMAT_EXTENSIBLE => {
-                // the subformat GUID sits right after the 22-byte WAVEFORMATEX
-                let ext = f as *const _ as *const u8;
-                let sub = unsafe { std::slice::from_raw_parts(ext.add(24), 16) };
-                sub == SUBTYPE_FLOAT
+                if f.cbSize < 22 {
+                    return None;
+                }
+                let ext = std::ptr::read_unaligned(ptr as *const WAVEFORMATEXTENSIBLE);
+                let g = ext.SubFormat;
+                g.data1 == SUBTYPE_FLOAT_DATA1
+                    && g.data2 == SUBTYPE_FLOAT_DATA2
+                    && g.data3 == SUBTYPE_FLOAT_DATA3
+                    && g.data4 == SUBTYPE_FLOAT_DATA4
             }
             WAVE_FORMAT_PCM => false,
             _ => return None,
@@ -603,5 +764,13 @@ mod tests {
             assert!((out[0] - 0.5).abs() < 1e-6);
             assert!((out[1] + 0.5).abs() < 1e-6);
         }
+    }
+
+    #[test]
+    fn refcount_never_underflows() {
+        stop();
+        stop();
+        assert_eq!(STATE.lock().unwrap().clients, 0);
+        assert!(!is_running());
     }
 }

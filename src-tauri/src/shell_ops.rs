@@ -23,7 +23,7 @@ pub enum Recycled {
 /// Is this path in a Recycle Bin right now? The same lookup `restore_from_bin` does.
 #[cfg(windows)]
 fn in_bin(path: &str) -> bool {
-    bin_entries()
+    bin_entries_for(Some(Path::new(path)))
         .iter()
         .any(|(_, _, original, _)| same_path(original, path))
 }
@@ -85,6 +85,7 @@ pub fn recycle_checked(_path: &Path) -> Result<Recycled, String> {
     Err("recycling is windows-only".into())
 }
 
+#[cfg(windows)]
 pub fn recycle(path: &Path) -> Result<(), String> {
     use windows::Win32::UI::Shell::{
         SHFileOperationW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FO_DELETE,
@@ -153,11 +154,32 @@ pub fn reveal(_path: &str) -> Result<(), String> {
     Err("shell verbs are windows-only".into())
 }
 
+#[cfg(windows)]
+struct ShellComGuard(bool);
+
+#[cfg(windows)]
+impl Drop for ShellComGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { windows::Win32::System::Com::CoUninitialize() };
+        }
+    }
+}
+
+#[cfg(windows)]
+fn init_shell_com() -> ShellComGuard {
+    use windows::Win32::Foundation::{S_FALSE, S_OK};
+    use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+    let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    ShellComGuard(hr == S_OK || hr == S_FALSE)
+}
+
 /// The real property sheet for the item, via the shell's "properties" verb.
 #[cfg(windows)]
 pub fn properties(path: &str) -> Result<(), String> {
     use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_INVOKEIDLIST, SHELLEXECUTEINFOW};
 
+    let _com = init_shell_com();
     let verb = wide("properties");
     let file = wide(path);
     let mut info = SHELLEXECUTEINFOW {
@@ -185,6 +207,7 @@ pub fn properties(_path: &str) -> Result<(), String> {
 pub fn open_default(path: &str) -> Result<(), String> {
     use windows::Win32::UI::Shell::{ShellExecuteExW, SHELLEXECUTEINFOW};
 
+    let _com = init_shell_com();
     let verb = wide("open");
     let file = wide(path);
     let mut info = SHELLEXECUTEINFOW {
@@ -268,7 +291,7 @@ pub fn restore_from_bin(path: &str) -> Result<(), String> {
     // The newest entry for this path wins: the same file can be recycled more
     // than once, and undoing the most recent delete is what was asked for.
     let mut best: Option<(std::time::SystemTime, PathBuf, PathBuf)> = None;
-    for (metadata, file, original, deleted_at) in bin_entries() {
+    for (metadata, file, original, deleted_at) in bin_entries_for(Some(target)) {
         if !same_path(&original, path) {
             continue;
         }
@@ -300,14 +323,29 @@ pub fn restore_from_bin(path: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Every entry in every Recycle Bin this user can read, as
-/// `($I path, $R path, original path, deleted at)`.
-///
-/// One bin per volume, each with a folder per SID; another user's folder simply
-/// cannot be read and is skipped.
-fn bin_entries() -> Vec<(PathBuf, PathBuf, String, std::time::SystemTime)> {
+fn drive_letter_of(path: &Path) -> Option<u8> {
+    match path.components().next()? {
+        std::path::Component::Prefix(prefix) => match prefix.kind() {
+            std::path::Prefix::Disk(d) | std::path::Prefix::VerbatimDisk(d) => {
+                Some(d.to_ascii_uppercase())
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Entries in the Recycle Bin (scoped to `for_path`'s volume when possible so checks do
+/// not scan `A:\`..`Z:\` repeatedly).
+fn bin_entries_for(
+    for_path: Option<&Path>,
+) -> Vec<(PathBuf, PathBuf, String, std::time::SystemTime)> {
     let mut out = Vec::new();
-    for letter in b'A'..=b'Z' {
+    let letters: Vec<u8> = match for_path.and_then(drive_letter_of) {
+        Some(d) => vec![d],
+        None => (b'A'..=b'Z').collect(),
+    };
+    for letter in letters {
         let root = PathBuf::from(format!("{}:\\$Recycle.Bin", letter as char));
         let Ok(sids) = std::fs::read_dir(&root) else {
             continue;
@@ -364,9 +402,23 @@ fn parse_recycled_metadata(bytes: &[u8]) -> Option<(String, std::time::SystemTim
         }
         String::from_utf16(&utf16).ok()?
     } else {
+        // Version 1 Windows Vista/XP writes a fixed 520-byte UTF-16LE buffer (`WCHAR[260]`)
+        // starting at offset 24; decode UTF-16LE when valid (bytes[25] == 0 for ASCII drive
+        // prefixes), falling back to NUL-terminated ASCII/UTF-8 for legacy fixtures.
         let rest = bytes.get(24..)?;
-        let end = rest.iter().position(|b| *b == 0)?;
-        String::from_utf8_lossy(&rest[..end]).to_string()
+        if rest.len() >= 520 && rest.get(1) == Some(&0) {
+            let utf16: Vec<u16> = rest
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+                .take_while(|&w| w != 0)
+                .collect();
+            String::from_utf16_lossy(&utf16)
+        } else {
+            let end = rest.iter().position(|b| *b == 0)?;
+            String::from_utf8_lossy(&rest[..end]).to_string()
+        }
     };
     if original.is_empty() {
         return None;

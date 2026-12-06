@@ -73,6 +73,7 @@ impl Rect {
 
 impl Screen {
     /// A point in this screen's own css px → the virtual space.
+    #[cfg(test)]
     pub fn to_virtual(&self, x: f64, y: f64) -> (f64, f64) {
         (self.logical.x + x, self.logical.y + y)
     }

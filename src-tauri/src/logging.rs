@@ -27,43 +27,59 @@ pub(crate) fn timestamp() -> String {
 }
 
 /// Log lines now come from several threads (power callbacks, the pump watchdog);
-/// without this the appends interleave.
-pub(crate) static LOG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// without this the appends interleave. Holds an open `BufWriter<File>` for the
+/// current log path instead of opening and closing on every log call.
+struct LogSink {
+    path: std::path::PathBuf,
+    writer: std::io::BufWriter<fs::File>,
+}
+
+static LOG_SINK: std::sync::Mutex<Option<LogSink>> = std::sync::Mutex::new(None);
 
 pub(crate) fn log_line(app: &AppHandle, msg: &str) {
-    let _serialised = LOG_LOCK.lock();
-    let msg = &format!("{} {msg}", timestamp());
-    eprintln!("[floaty] {msg}");
-    // Through the helper, not `app.path()` directly: this is the one data-dir
-    // consumer that used to resolve its own path, and the log is written on every
-    // line — a fixture world would otherwise be half a world, with the file that
-    // changes most still landing in the real install.
-    let path = store::app_data_dir(app).join("floaty.log");
-    // Roll rather than wipe: emptying the file destroys exactly the evidence
-    // someone is looking for (see `diagnostics.rs`).
-    //
-    // The note about it goes into the same append instead of through `log_line`,
-    // which would deadlock on the lock this function is holding. It is worth
-    // writing down: "the lines I was looking for are gone" now has a visible
-    // reason and a file to look in.
     use std::fmt::Write as _;
-    let mut line = String::new();
+    use std::io::Write as _;
+
+    let mut guard = match LOG_SINK.lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let line_text = format!("{} {msg}", timestamp());
+    eprintln!("[floaty] {line_text}");
+    let path = store::app_data_dir(app).join("floaty.log");
+
+    let mut rolled_note = String::new();
     let size = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
     if diagnostics::should_roll(size) {
+        // Drop the open handle before renaming the active log file on Windows.
+        *guard = None;
         diagnostics::roll(&path);
         let _ = writeln!(
-            line,
+            rolled_note,
             "{} log was {} — rolled to floaty.log.1",
             timestamp(),
             diagnostics::human_bytes(size)
         );
     }
-    let _ = writeln!(line, "{msg}");
-    use std::io::Write as _;
-    fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-        .and_then(|mut f| f.write_all(line.as_bytes()))
-        .ok();
+
+    let need_open = guard.as_ref().is_none_or(|sink| sink.path != path);
+    if need_open {
+        *guard = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .ok()
+            .map(|f| LogSink {
+                path: path.clone(),
+                writer: std::io::BufWriter::new(f),
+            });
+    }
+
+    if let Some(sink) = guard.as_mut() {
+        if !rolled_note.is_empty() {
+            let _ = sink.writer.write_all(rolled_note.as_bytes());
+        }
+        let _ = writeln!(sink.writer, "{line_text}");
+        let _ = sink.writer.flush();
+    }
 }

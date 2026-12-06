@@ -16,15 +16,14 @@ use std::path::PathBuf;
 #[cfg(windows)]
 mod win {
     use super::PathBuf;
-    use windows::core::{BOOL, PCWSTR};
-    use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND};
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{HGLOBAL, HWND};
     use windows::Win32::System::DataExchange::{
-        CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable,
-        OpenClipboard, SetClipboardData,
+        CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
     };
-    use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+    use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
     use windows::Win32::System::Ole::CF_HDROP;
-    use windows::Win32::UI::Shell::{DragQueryFileW, DROPFILES, HDROP};
+    use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
 
     /// Retry an open: another process can hold the clipboard for a few milliseconds at a
     /// time (a shell copy, a screenshot tool), and failing then would look like "paste
@@ -73,9 +72,24 @@ mod win {
     }
 
     /// Put paths on the clipboard as a file list, the way Explorer's Copy does.
+    #[cfg(test)]
+    #[allow(dead_code)]
     pub fn set_files(paths: &[PathBuf]) -> Result<(), String> {
+        use windows::core::BOOL;
+        use windows::Win32::Foundation::{GlobalFree, HANDLE};
+        use windows::Win32::System::DataExchange::{EmptyClipboard, SetClipboardData};
+        use windows::Win32::System::Memory::{GlobalAlloc, GMEM_MOVEABLE, GMEM_ZEROINIT};
+        use windows::Win32::UI::Shell::DROPFILES;
         if paths.is_empty() {
             return Err("nothing to copy".into());
+        }
+        struct GlobalGuard(HGLOBAL);
+        impl Drop for GlobalGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = GlobalFree(Some(self.0));
+                }
+            }
         }
         // DROPFILES, then the paths as wide strings, then one extra NUL for the list.
         let mut names: Vec<u16> = Vec::new();
@@ -87,7 +101,9 @@ mod win {
         let header = std::mem::size_of::<DROPFILES>();
         let bytes = header + names.len() * 2;
         unsafe {
-            let global = GlobalAlloc(GMEM_MOVEABLE, bytes).map_err(|e| e.to_string())?;
+            let global =
+                GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, bytes).map_err(|e| e.to_string())?;
+            let guard = GlobalGuard(global);
             let mem = GlobalLock(global);
             if mem.is_null() {
                 return Err("could not lock the clipboard block".into());
@@ -109,6 +125,8 @@ mod win {
             let set = SetClipboardData(CF_HDROP.0 as u32, Some(HANDLE(global.0)));
             let _ = CloseClipboard();
             set.map_err(|e| format!("could not set the clipboard: {e}"))?;
+            // Windows owns the HGLOBAL once SetClipboardData succeeds.
+            std::mem::forget(guard);
         }
         Ok(())
     }
@@ -127,16 +145,14 @@ mod win {
             let mut out = None;
             if let Ok(handle) = GetClipboardData(CF_UNICODETEXT.0 as u32) {
                 if !handle.is_invalid() {
-                    let ptr =
-                        windows::Win32::System::Memory::GlobalLock(HGLOBAL(handle.0)) as *const u16;
-                    if !ptr.is_null() {
-                        let mut len = 0usize;
-                        while *ptr.add(len) != 0 && len < 32_768 {
-                            len += 1;
-                        }
-                        let slice = std::slice::from_raw_parts(ptr, len);
-                        out = Some(String::from_utf16_lossy(slice));
-                        let _ = windows::Win32::System::Memory::GlobalUnlock(HGLOBAL(handle.0));
+                    let hmem = HGLOBAL(handle.0);
+                    let max_u16 = (GlobalSize(hmem) / 2).min(32_768);
+                    let ptr = GlobalLock(hmem) as *const u16;
+                    if !ptr.is_null() && max_u16 > 0 {
+                        let slice = std::slice::from_raw_parts(ptr, max_u16);
+                        let len = slice.iter().position(|&w| w == 0).unwrap_or(max_u16);
+                        out = Some(String::from_utf16_lossy(&slice[..len]));
+                        let _ = GlobalUnlock(hmem);
                     }
                 }
             }
@@ -160,14 +176,10 @@ pub fn clipboard_files() -> Vec<PathBuf> {
 }
 
 /// Put paths on the clipboard so Explorer and other apps see a file copy.
-#[cfg(windows)]
+#[cfg(all(test, windows))]
+#[allow(dead_code)]
 pub fn set_clipboard_files(paths: &[PathBuf]) -> Result<(), String> {
     win::set_files(paths)
-}
-
-#[cfg(not(windows))]
-pub fn set_clipboard_files(_paths: &[PathBuf]) -> Result<(), String> {
-    Err("only Windows has a file clipboard".into())
 }
 
 /// The clipboard's text, as a candidate path, when it holds one.

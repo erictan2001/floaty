@@ -51,15 +51,17 @@ mod win {
     use tauri::{AppHandle, Emitter, EventTarget, Manager};
     use windows::core::{implement, w, Interface, Ref, Result as WinResult, BOOL};
     use windows::Win32::Foundation::{HWND, LPARAM, POINTL};
-    use windows::Win32::System::Com::{IDataObject, DVASPECT_CONTENT, FORMATETC, TYMED_HGLOBAL};
+    use windows::Win32::System::Com::{
+        IDataObject, DVASPECT_CONTENT, FORMATETC, STGMEDIUM, TYMED_HGLOBAL,
+    };
     use windows::Win32::System::Ole::{
-        IDropTarget, IDropTarget_Impl, RegisterDragDrop, RevokeDragDrop, CF_HDROP, DROPEFFECT,
-        DROPEFFECT_COPY, DROPEFFECT_NONE,
+        IDropTarget, IDropTarget_Impl, RegisterDragDrop, ReleaseStgMedium, RevokeDragDrop,
+        CF_HDROP, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_NONE,
     };
     use windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
-    use windows::Win32::UI::Shell::{DragFinish, DragQueryFileW, HDROP};
+    use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
     use windows::Win32::UI::WindowsAndMessaging::{
-        EnumChildWindows, GetClassNameW, GetPropW, GetWindowThreadProcessId,
+        EnumChildWindows, GetClassNameW, GetPropW, GetWindowThreadProcessId, IsWindow,
     };
 
     use crate::log_line;
@@ -124,12 +126,12 @@ mod win {
             };
             let mut paths = Vec::new();
             let got = unsafe { paths_of(data, |p| paths.push(p)) };
-            let Some(_hdrop) = got else {
+            if !got {
                 self.entered.set(false);
                 self.effect.set(DROPEFFECT_NONE);
                 unsafe { *effect = DROPEFFECT_NONE };
                 return Ok(());
-            };
+            }
             self.entered.set(true);
             self.effect.set(DROPEFFECT_COPY);
             self.emit(
@@ -183,7 +185,7 @@ mod win {
                 return Ok(());
             };
             let mut paths = Vec::new();
-            if let Some(hdrop) = unsafe { paths_of(data, |p| paths.push(p)) } {
+            if unsafe { paths_of(data, |p| paths.push(p)) } {
                 crate::remember_drop(
                     &paths
                         .iter()
@@ -197,15 +199,22 @@ mod win {
                         position: Position { x: pt.x, y: pt.y },
                     },
                 );
-                unsafe { DragFinish(hdrop) };
             }
             unsafe { *effect = DROPEFFECT_COPY };
             Ok(())
         }
     }
 
-    /// The paths in a drag, or `None` when it is not a file drag.
-    unsafe fn paths_of(data: &IDataObject, mut push: impl FnMut(String)) -> Option<HDROP> {
+    struct StgMediumGuard(STGMEDIUM);
+    impl Drop for StgMediumGuard {
+        fn drop(&mut self) {
+            unsafe { ReleaseStgMedium(&mut self.0) };
+        }
+    }
+
+    /// The paths in a drag, or `false` when it is not a file drag.
+    /// `STGMEDIUM` is always released via `ReleaseStgMedium` per OLE ownership rules.
+    unsafe fn paths_of(data: &IDataObject, mut push: impl FnMut(String)) -> bool {
         let format = FORMATETC {
             cfFormat: CF_HDROP.0,
             ptd: ptr::null_mut(),
@@ -213,8 +222,11 @@ mod win {
             lindex: -1,
             tymed: TYMED_HGLOBAL.0 as u32,
         };
-        let medium = unsafe { data.GetData(&format) }.ok()?;
-        let hdrop = HDROP(unsafe { medium.u.hGlobal }.0 as _);
+        let Ok(medium) = (unsafe { data.GetData(&format) }) else {
+            return false;
+        };
+        let guard = StgMediumGuard(medium);
+        let hdrop = HDROP(unsafe { guard.0.u.hGlobal }.0 as _);
         for i in 0..unsafe { DragQueryFileW(hdrop, u32::MAX, None) } {
             let len = unsafe { DragQueryFileW(hdrop, i, None) } as usize;
             let mut buf = vec![0u16; len + 1];
@@ -225,7 +237,7 @@ mod win {
                     .to_string(),
             );
         }
-        Some(hdrop)
+        true
     }
 
     /// Every window under `top`, at any depth, in one list.
@@ -268,6 +280,12 @@ mod win {
     /// it. Somebody else's target — Chromium's on its widget window — comes off
     /// first, so exactly one implementation answers.
     fn walk(app: &AppHandle, label: &str) {
+        // Prune targets for destroyed HWNDs so closed overlays do not retain IDropTargets.
+        HELD.with(|h| {
+            h.borrow_mut()
+                .retain(|k, _| unsafe { IsWindow(Some(HWND(*k as *mut _))) }.as_bool());
+        });
+
         let Some(window) = app.get_webview_window(label) else {
             return;
         };
@@ -327,16 +345,18 @@ mod win {
     pub(super) fn install(app: &AppHandle, label: &str) {
         settle(app, label);
 
-        // Chromium's own target is removed a moment after its windows appear, a
-        // replaced renderer brings a new one, and a page that has not loaded yet
-        // has none: keep walking for a while so none of those is the last word.
+        // Chromium's own target is removed shortly after creation; retry briefly with
+        // bounded backoff while the window remains alive.
         let app = app.clone();
         let label = label.to_string();
         std::thread::spawn(move || {
             let mut walks: Vec<u64> = RETRY_MS.to_vec();
-            walks.extend(std::iter::repeat_n(2000, 60));
+            walks.extend([2000, 2000, 2000]);
             for delay in walks {
                 std::thread::sleep(Duration::from_millis(delay));
+                if app.get_webview_window(&label).is_none() {
+                    break;
+                }
                 let handle = app.clone();
                 let label = label.clone();
                 let _ = app.run_on_main_thread(move || settle(&handle, &label));
