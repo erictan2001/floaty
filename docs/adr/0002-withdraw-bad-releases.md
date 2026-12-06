@@ -2,7 +2,7 @@
 
 Floaty's updater reads a signed manifest published alongside the GitHub release, and there
 is no server behind it. A strict, future-proof update path is worth breaking the current
-one for, so the escape hatch for a bad release is to *withdraw* it - delete the release and
+one for, so the escape hatch for a bad release is to _withdraw_ it - delete the release and
 its `latest.json` and publish a fixed one - rather than to add a remote flag. Clients that
 have not updated fail visibly and keep running the build they already have.
 

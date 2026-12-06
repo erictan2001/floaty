@@ -42,7 +42,6 @@ function pad(n) {
   return String(n).padStart(2, "0");
 }
 
-
 /** Break a millisecond span into the two units worth showing. */
 function parts(ms) {
   const s = Math.max(0, Math.floor(ms / 1000));
@@ -139,7 +138,8 @@ export default {
           rec.data.target = before;
         } else {
           rec.data.what = what.value.trim();
-          if (!input.value) rec.data.target = ""; // cleared on purpose
+          if (!input.value)
+            rec.data.target = ""; // cleared on purpose
           else if (complete(input.value)) rec.data.target = input.value;
         }
         await api.record.save(rec);
@@ -201,7 +201,9 @@ export default {
     }
 
     render();
-    api.log(`countdown ${id}: mounted, what=${rec.data.what || "none"}, target=${rec.data.target || "none"} showing "${time.textContent}"`);
+    api.log(
+      `countdown ${id}: mounted, what=${rec.data.what || "none"}, target=${rec.data.target || "none"} showing "${time.textContent}"`,
+    );
     // A timer floaty owns: it is cleared when the widget goes, so there is no reaper to write
     // and nothing to leak if the overlay unmounts this without telling the module.
     api.every(id, 1000, render);

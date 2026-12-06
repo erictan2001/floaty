@@ -13,7 +13,7 @@ Labels for all of them: `good first issue`, `help wanted`, plus one area label.
 - **Title:** `Theme: pin-row checkbox uses hardcoded accent #6c5ce7`
 - **Labels:** `good first issue`, `help wanted`, `area: theme`
 - **Body:**
-  - BACKLOG.md, "Unfinished features": *Theme knob: accent colour and panel opacity are hardcoded.*
+  - BACKLOG.md, "Unfinished features": _Theme knob: accent colour and panel opacity are hardcoded._
   - `src/styles/floatie.css:698` sets `accent-color: #6c5ce7;` while `src/styles/base.css:4` already defines `--accent: #6c5ce7;`.
   - Replace the literal with `var(--accent)` so one variable controls the accent.
 - **Acceptance:** `grep -n "6c5ce7" src/styles/floatie.css` returns nothing; `npm run build` and `npm test` pass; the pin checkbox still renders purple.
@@ -23,7 +23,7 @@ Labels for all of them: `good first issue`, `help wanted`, plus one area label.
 - **Title:** `Theme: panel background alpha is hardcoded in --panel-bg`
 - **Labels:** `good first issue`, `help wanted`, `area: theme`
 - **Body:**
-  - BACKLOG.md, "Unfinished features": *Theme knob: … panel opacity are hardcoded.*
+  - BACKLOG.md, "Unfinished features": _Theme knob: … panel opacity are hardcoded._
   - `src/styles/base.css:13` writes the alphas `0.84` and `0.74` directly inside `--panel-bg`.
   - Add a `--panel-opacity` (or two alphas) in `:root` and build `--panel-bg` from it. Keep the default values identical.
 - **Acceptance:** `npm run verify:panes` and `npm run verify:palette` pass against `npm run dev`; `--panel-bg` resolves to the same gradient as before (the palette and the desktop panels both read it).
@@ -33,7 +33,7 @@ Labels for all of them: `good first issue`, `help wanted`, plus one area label.
 - **Title:** `Remove unused manifestFor from pluginManifest.ts`
 - **Labels:** `good first issue`, `help wanted`, `area: frontend`
 - **Body:**
-  - BACKLOG.md, "Known bugs": *`pluginManifest::manifestFor` (`pluginManifest.ts:94`) is exported and read by nobody.*
+  - BACKLOG.md, "Known bugs": _`pluginManifest::manifestFor` (`pluginManifest.ts:94`) is exported and read by nobody._
   - Verified at `src/widgets/pluginManifest.ts:99-101`; a repo-wide grep finds no caller (the line number in the backlog is stale).
   - Delete the three-line function. Its neighbours walk `entries` directly, so nothing else changes.
 - **Acceptance:** `grep -rn manifestFor src verify scripts examples` returns nothing; `npx tsc --noEmit` and `npm test` pass.
@@ -43,7 +43,7 @@ Labels for all of them: `good first issue`, `help wanted`, plus one area label.
 - **Title:** `Rename floaty_dropped_inner: it is the group/merge path, not a drop`
 - **Labels:** `good first issue`, `help wanted`, `area: backend`
 - **Body:**
-  - BACKLOG.md, "Known bugs": *Names left behind by the refactor: `floaty_dropped_inner` (`disk_drag.rs:381`) is the whole group/merge path now, not a drop.*
+  - BACKLOG.md, "Known bugs": _Names left behind by the refactor: `floaty_dropped_inner` (`disk_drag.rs:381`) is the whole group/merge path now, not a drop._
   - Definition at `src-tauri/src/disk_drag.rs:407`; callers at `:395`; the name is also quoted in a comment in `src-tauri/src/drag_commands.rs`.
   - Pick a name that says "group/merge" (for example `group_on_drop`), rename the fn and the three references, and fix the doc comment at `:381`.
 - **Acceptance:** `grep -rn floaty_dropped_inner src-tauri` returns nothing; `cargo test --lib` and `cargo clippy -- -D warnings` pass (run from `src-tauri`, with the app closed).
@@ -53,7 +53,7 @@ Labels for all of them: `good first issue`, `help wanted`, plus one area label.
 - **Title:** `Add a third example plugin (examples/plugins says three; there are two)`
 - **Labels:** `good first issue`, `help wanted`, `area: plugins`
 - **Body:**
-  - BACKLOG.md, "Unfinished features": *A third example plugin.*
+  - BACKLOG.md, "Unfinished features": _A third example plugin._
   - `examples/plugins/README.md:3` says "Three complete plugins", and the table at `:10` lists two. Folders present: `countdown/`, `trail/`.
   - Add a small self-contained plugin (`plugin.json` + `index.js`, no dependencies, only the documented `api`), then add its row to the table. Read `docs/PLUGINS.md` first.
 - **Acceptance:** `npm run check:examples` passes; `cargo test --lib the_examples_validate_like_any_other_plugin` passes (`plugins.rs:1226`).

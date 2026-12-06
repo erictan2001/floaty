@@ -14,11 +14,11 @@ ids, `tsc`, Vite), then compiles in release and bundles whatever `bundle.targets
 in `tauri.conf.json` asks for — `"all"` here, which on Windows means both
 installers:
 
-| Output | What it is |
-| --- | --- |
+| Output                                                                   | What it is                                              |
+| ------------------------------------------------------------------------ | ------------------------------------------------------- |
 | `src-tauri\target\release\bundle\nsis\Floaty_<version>_<arch>-setup.exe` | NSIS installer — `arm64` or `x64`, following the target |
-| `src-tauri\target\release\bundle\msi\Floaty_<version>_<arch>_en-US.msi` | WiX (MSI) installer |
-| `src-tauri\target\release\floaty.exe` | the application on its own |
+| `src-tauri\target\release\bundle\msi\Floaty_<version>_<arch>_en-US.msi`  | WiX (MSI) installer                                     |
+| `src-tauri\target\release\floaty.exe`                                    | the application on its own                              |
 
 Without `--target` the build is for the machine you are on, so on this ARM64 machine the
 installer it leaves is the `arm64` one; the workflow asks for both explicitly (see
@@ -30,10 +30,10 @@ Windows only, and nothing is signed unless you sign it.
 
 Both architectures build from the same command with a target:
 
-| Target | What it is |
-| --- | --- |
-| `x86_64-pc-windows-msvc` | Intel and AMD — what you get by default |
-| `aarch64-pc-windows-msvc` | Windows on ARM |
+| Target                    | What it is                              |
+| ------------------------- | --------------------------------------- |
+| `x86_64-pc-windows-msvc`  | Intel and AMD — what you get by default |
+| `aarch64-pc-windows-msvc` | Windows on ARM                          |
 
 ```powershell
 rustup target add aarch64-pc-windows-msvc
@@ -45,7 +45,7 @@ this project points people at is the NSIS one. The ARM64 MSVC toolset is part of
 normal Visual Studio install with the C++ workload.
 
 One trap worth knowing before it bites: `tauri::generate_context!()` reads
-`frontendDist` *while the crate compiles*, so a Rust step with no frontend build behind
+`frontendDist` _while the crate compiles_, so a Rust step with no frontend build behind
 it panics — `cargo test` and `cargo check` included:
 
 ```
@@ -60,7 +60,7 @@ Run `npm run build` first, or let `npm run tauri build` do it — that is what i
 ## Signing it
 
 Builds are unsigned: Windows has no certificate to check, so the first run gets
-SmartScreen's "Windows protected your PC" (*More info* → *Run anyway*) and the
+SmartScreen's "Windows protected your PC" (_More info_ → _Run anyway_) and the
 installer's publisher shows as unknown. That is a certificate, not a code change —
 with one in the machine's certificate store, Tauri signs both the executable and
 the installers through `signtool`. In `src-tauri/tauri.conf.json`:
@@ -102,9 +102,9 @@ signed updater feed (`latest.json` and its `.sig` files) to the GitHub release f
 tag. The targets are the point: the updater feed is keyed by the triple of the machine
 running the app, so a release has to carry an entry for each machine it means to update —
 [Releasing an update](#releasing-an-update) has the detail. Each leg runs on its native
-runner, and they run one after the other because tauri-action *merges* its entry into the
+runner, and they run one after the other because tauri-action _merges_ its entry into the
 feed already attached to the release instead of replacing it. The frontend is built
-*before* any Rust step — `cargo test` included — because the crate compiles `dist/` into
+_before_ any Rust step — `cargo test` included — because the crate compiles `dist/` into
 itself (see [Release](#building-a-release)); each leg runs the tests natively, on the target it is
 releasing. The version in the bundles is
 taken from the tag, so the release page and the file you download cannot disagree about
@@ -122,9 +122,9 @@ has the list, and [Withdrawing a bad release](#withdrawing-a-bad-release) has wh
 draft buys you.
 
 The same workflow can be run by hand against a tag that already exists (Actions →
-**release** → *Run workflow*, naming the tag). The draft-then-publish ordering is not a
+**release** → _Run workflow_, naming the tag). The draft-then-publish ordering is not a
 setting to remember — it is what the workflow does — and see [Signing](#signing-it) for
-what a signed *installer* needs (the thumbprint is per-machine, so it belongs in a
+what a signed _installer_ needs (the thumbprint is per-machine, so it belongs in a
 repository secret).
 
 ## Releasing an update
@@ -132,7 +132,7 @@ repository secret).
 A tagged release publishes two things: the installer, and the feed a running copy reads to
 find it. `plugins > updater > endpoints` in `src-tauri/tauri.conf.json` is
 `https://github.com/erictan2001/floaty/releases/latest/download/latest.json`, so the
-manifest and the signed archive it names have to be attached to the latest *published*
+manifest and the signed archive it names have to be attached to the latest _published_
 release — the workflow keeps the release a draft until the checks pass and publishes it
 then — or that URL 404s and a check reports "could not check" rather than "up to date".
 That address has to be the stable one and not a per-release URL, which is one of the things
@@ -156,7 +156,7 @@ convenient — there is nothing for CI to be handed beyond the key — and weake
 password would be: whoever reads the key, or the secret, can sign an update that every
 installed copy accepts as genuine. Regenerating the pair with a password means putting the
 new public key into `src-tauri/tauri.conf.json` and updating both secrets; and note that a
-release signed with a *new* key is refused by every copy still carrying the old public key,
+release signed with a _new_ key is refused by every copy still carrying the old public key,
 so those installs have to fetch the installer by hand once.
 
 **The public key has to stay in step with the private key.** The `pubkey` in the config is
@@ -167,7 +167,7 @@ updater > pubkey` … won't be accepted at runtime". That mismatch is not a warn
 past.
 
 **A release carries both triples.** The updater looks up its manifest entry by the target
-of the machine *running* the app, not of the machine that built the release. This machine is
+of the machine _running_ the app, not of the machine that built the release. This machine is
 ARM64, so it asks for `windows-aarch64`, and a manifest that only carries `windows-x86_64`
 fails the check with `None of the fallback platforms [windows-aarch64] were found in the
 response platforms object` — and an ARM64-only release fails an x64 copy the same way in
@@ -180,8 +180,8 @@ would each read a feed missing the other's key and the release would end up
 single-architecture.
 
 **The update check is manual.** Nothing phones home: no request on launch, no polling while
-it runs. General section → **Updates** → *check for updates* is the only thing that touches the
-feed, and *install and restart* the only thing that downloads — the archive is verified
+it runs. General section → **Updates** → _check for updates_ is the only thing that touches the
+feed, and _install and restart_ the only thing that downloads — the archive is verified
 against the public key above and the app restarts into it. A check that could not be made
 says exactly that instead of reporting you as up to date. An update that fails leaves the
 install it was replacing running rather than half-applied.
@@ -253,9 +253,9 @@ running app while that is sorted out.
 That only works if the bad release never went public, and the workflow is arranged to keep
 it that way: the release is a draft until the checks pass, so one that fails them is
 already withdrawn by staying a draft, without anyone doing it by hand. While it is a draft,
-`/releases/latest` keeps serving the *previous* release — which is what an installed copy
+`/releases/latest` keeps serving the _previous_ release — which is what an installed copy
 should see, rather than a feed that carries one architecture and not the other yet, or one
-whose signature does not verify. When you do have a bad *published* release, delete it and
+whose signature does not verify. When you do have a bad _published_ release, delete it and
 its `latest.json`: the next release takes over the same address, which is why the endpoint
 is a stable one rather than a per-release URL.
 

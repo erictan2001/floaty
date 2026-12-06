@@ -25,12 +25,14 @@ Changes: `'unsafe-inline'` removed from `script-src` and from `style-src`. Nothi
 ## (b) Evidence that the removed directives are not needed in production
 
 `script-src 'unsafe-inline'`:
+
 - `index.html:10` is `<script type="module" src="/src/bootstrap.ts"></script>` (external).
 - `settings.html:10` is `<script type="module" src="/src/settings.ts"></script>` (external).
 - No inline `<script>` bodies and no `on*=` handler attributes found in `index.html`, `settings.html`, or `src/`.
 - Vite production build emits external module scripts only.
 
 `style-src 'unsafe-inline'`:
+
 - No `<style>` element in `src/` (grep for `<style` returns nothing).
 - No `style=` attribute in `src/` markup. The `innerHTML` templates at `src/widgets/appicon.ts:56`, `src/widgets/sysmon.ts:53`, and `src/widgets/visualizer.ts:44` contain no `style=` attributes.
 - `style-src` covers `<style>` elements and `style` attributes. It does not cover CSSOM writes. The ~47 `.style.<prop> = ...` assignments in `src/` (e.g. `el.style.transform = ...`) go through CSSOM and are not blocked by CSP.

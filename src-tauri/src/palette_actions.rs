@@ -48,12 +48,7 @@ pub fn resolve_scene_name(query: &str, scenes: &[SceneSummary]) -> SceneResoluti
     // 2. Prefix match if no exact match
     let prefix_matches: Vec<&SceneSummary> = scenes
         .iter()
-        .filter(|s| {
-            s.name
-                .trim()
-                .to_lowercase()
-                .starts_with(&q.to_lowercase())
-        })
+        .filter(|s| s.name.trim().to_lowercase().starts_with(&q.to_lowercase()))
         .collect();
 
     if prefix_matches.len() == 1 {
@@ -114,18 +109,12 @@ fn available_commands_list() -> Vec<PaletteHit> {
             "redo the last undone desktop change",
             PaletteAction::new("redo", None),
         ),
-        command_usage_hit(
-            "> note <text>",
-            "create a new sticky note with text",
-        ),
+        command_usage_hit("> note <text>", "create a new sticky note with text"),
         command_usage_hit(
             "> scene save <name>",
             "save current desktop layout as a named scene",
         ),
-        command_usage_hit(
-            "> scene <name>",
-            "apply a saved desktop scene",
-        ),
+        command_usage_hit("> scene <name>", "apply a saved desktop scene"),
         command_action_hit(
             "> focus",
             "start a 25-minute focus session",
@@ -309,17 +298,18 @@ pub fn parse_command_query(query: &str, scenes: &[SceneSummary]) -> Vec<PaletteH
                         format!("save current desktop layout as '{valid_name}'"),
                         PaletteAction::new("scene_save", Some(valid_name)),
                     )],
-                    Err(err) => vec![command_usage_hit(
-                        format!("> scene save {name}"),
-                        err,
-                    )],
+                    Err(err) => vec![command_usage_hit(format!("> scene save {name}"), err)],
                 }
             } else {
                 // "> scene <name>"
                 let scene_name = tail_trimmed.trim();
                 match resolve_scene_name(scene_name, scenes) {
                     SceneResolution::Exact(scene) => {
-                        let noun = if scene.count == 1 { "floatie" } else { "floaties" };
+                        let noun = if scene.count == 1 {
+                            "floatie"
+                        } else {
+                            "floaties"
+                        };
                         vec![command_action_hit(
                             format!("> scene {}", scene.name),
                             format!("apply scene '{}' ({} {noun})", scene.name, scene.count),
@@ -452,7 +442,11 @@ pub(crate) async fn run_action(app: &AppHandle, hit: PaletteHit) -> Result<Palet
                 _ => return Err("scene name cannot be blank".to_string()),
             };
             let summary = scenes::floaty_scene_save(name.to_string(), app.clone())?;
-            let noun = if summary.count == 1 { "floatie" } else { "floaties" };
+            let noun = if summary.count == 1 {
+                "floatie"
+            } else {
+                "floaties"
+            };
             Ok(PaletteRun {
                 note: format!("saved scene '{}' ({} {noun})", summary.name, summary.count),
             })
@@ -479,7 +473,9 @@ pub(crate) async fn run_action(app: &AppHandle, hit: PaletteHit) -> Result<Palet
                 None => focus::PALETTE_FOCUS_MINS,
             };
             if !(1..=180).contains(&minutes) {
-                return Err("focus length must be a whole number of minutes from 1 to 180".to_string());
+                return Err(
+                    "focus length must be a whole number of minutes from 1 to 180".to_string(),
+                );
             }
             let view = focus::start_session(app, minutes * 60, focus::PALETTE_BREAK_SECS)?;
             Ok(PaletteRun {
@@ -581,10 +577,7 @@ mod tests {
         let ws_hits = parse_command_query("   >   ", &scenes);
         assert_eq!(ws_hits.len(), 10);
         assert_eq!(ws_hits[0].title, "> tidy");
-        assert_eq!(
-            ws_hits[0].command,
-            Some(PaletteAction::new("tidy", None))
-        );
+        assert_eq!(ws_hits[0].command, Some(PaletteAction::new("tidy", None)));
     }
 
     #[test]
@@ -593,10 +586,7 @@ mod tests {
         let hits = parse_command_query("> tidy", &scenes);
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].title, "> tidy");
-        assert_eq!(
-            hits[0].command,
-            Some(PaletteAction::new("tidy", None))
-        );
+        assert_eq!(hits[0].command, Some(PaletteAction::new("tidy", None)));
 
         // Surrounding whitespace
         let ws = parse_command_query("  >   tidy   ", &scenes);
@@ -662,7 +652,8 @@ mod tests {
         );
 
         // Exact text preserving interior spaces and leading indent
-        let exact = parse_command_query("> note   two leading spaces and   three internal", &scenes);
+        let exact =
+            parse_command_query("> note   two leading spaces and   three internal", &scenes);
         assert_eq!(exact.len(), 1);
         assert_eq!(
             exact[0].command,
@@ -729,7 +720,10 @@ mod tests {
         );
 
         let hit_caps = parse_command_query("  > scene WORK  ", &scenes);
-        assert_eq!(hit_caps[0].command, Some(PaletteAction::new("scene_apply", Some("scene-1".into()))));
+        assert_eq!(
+            hit_caps[0].command,
+            Some(PaletteAction::new("scene_apply", Some("scene-1".into())))
+        );
 
         // Prefix match unique
         let hit_gam = parse_command_query("> scene gam", &scenes);

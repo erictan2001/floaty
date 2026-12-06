@@ -723,15 +723,12 @@ mod tests {
     fn maximum_100_scenes_is_enforced() {
         let mut store = SceneStore::default();
         for i in 1..=100 {
-            store
-                .document
-                .scenes
-                .push(SceneEntry {
-                    id: format!("scene-{i}"),
-                    name: format!("Scene {i}"),
-                    updated_at: 100,
-                    items: Vec::new(),
-                });
+            store.document.scenes.push(SceneEntry {
+                id: format!("scene-{i}"),
+                name: format!("Scene {i}"),
+                updated_at: 100,
+                items: Vec::new(),
+            });
         }
         let recs = vec![sample_rec("note-1", 10, 20, serde_json::json!({}))];
         let res = store.save("Scene 101", &recs);
@@ -909,7 +906,9 @@ mod tests {
         // Attempt to save a second scene
         let res = store.save("Second Scene", &recs);
         assert!(res.is_err());
-        assert!(res.unwrap_err().contains("failed to write scenes file atomically"));
+        assert!(res
+            .unwrap_err()
+            .contains("failed to write scenes file atomically"));
 
         // Prior document in-memory is completely preserved
         assert_eq!(store.list().len(), 1);
@@ -928,7 +927,10 @@ mod tests {
         assert_eq!(store.list().len(), 0);
 
         // File on disk must be preserved, not overwritten or deleted
-        assert_eq!(fs::read_to_string(&path).unwrap(), "damaged unreadable text");
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "damaged unreadable text"
+        );
 
         let recs = vec![sample_rec("note-1", 10, 20, serde_json::json!({}))];
         assert!(store.save("Test", &recs).is_err());
@@ -1174,7 +1176,7 @@ mod tests {
 
         let clamped = &plan.changes[0];
         assert_eq!(clamped.x, 1620); // 1920 - 300
-        assert_eq!(clamped.y, 880);  // 1080 - 200
+        assert_eq!(clamped.y, 880); // 1080 - 200
     }
 
     #[test]

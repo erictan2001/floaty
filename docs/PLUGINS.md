@@ -11,12 +11,12 @@ touching floaty's source.
 
 ## The two halves
 
-Every widget kind is described in two places, split by *who needs the fact*:
+Every widget kind is described in two places, split by _who needs the fact_:
 
-| | Backend — `src-tauri/src/plugins.rs` | Frontend — `src/widgets/<name>.ts` |
-| --- | --- | --- |
-| owns | identity (`id`, `name`, `description`), geometry (`default_size`, `resizable`, the per-record clamp), the data a fresh widget starts with, the quick-add label, layout priority, and whether the kind stands for something on disk | behaviour: `mount`, `describe`, optional settings rows |
-| needed by | the store, the hit rects, `floaty_plugins` (the manifest) | the windows that draw the widget |
+|           | Backend — `src-tauri/src/plugins.rs`                                                                                                                                                                                               | Frontend — `src/widgets/<name>.ts`                     |
+| --------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------ |
+| owns      | identity (`id`, `name`, `description`), geometry (`default_size`, `resizable`, the per-record clamp), the data a fresh widget starts with, the quick-add label, layout priority, and whether the kind stands for something on disk | behaviour: `mount`, `describe`, optional settings rows |
+| needed by | the store, the hit rects, `floaty_plugins` (the manifest)                                                                                                                                                                          | the windows that draw the widget                       |
 
 The frontend reads the backend's half from the manifest (`src/widgets/pluginManifest.ts`),
 so the numbers and names exist once. For built-ins that is a compile-time table;
@@ -29,12 +29,12 @@ a special case.
 **From a `.zip`** — the usual way to receive one:
 
 1. Settings → **Plugins** → **install from .zip…** and pick the archive.
-2. Floaty unpacks it into a scratch folder, checks that it *is* a plugin (one
+2. Floaty unpacks it into a scratch folder, checks that it _is_ a plugin (one
    `plugin.json`, a valid id that does not clash with a built-in, an entry file
    inside the folder), and only then moves it into
    `%APPDATA%\com.floaty.app\plugins\<id>`. Both windows reload and the plugin
    is in the list.
-3. Floaty reads the archive *first* and says what it is before writing anything:
+3. Floaty reads the archive _first_ and says what it is before writing anything:
    the id, name, version, author, how many files and bytes, which plugin api it
    was written against, and — when you already have that plugin — both versions
    and whether this is an upgrade, a downgrade or the same version again, and every
@@ -46,7 +46,7 @@ a special case.
 The archive may hold the plugin folder (`countdown/plugin.json`, which is what
 zipping a folder gives you) or its files at the top level. A zip that is not a
 plugin, is not a zip at all, or holds several plugins is refused by name, with the
-reason, *before* anything is written to the plugins folder.
+reason, _before_ anything is written to the plugins folder.
 
 **Updating** a plugin is installing it again: the same button, the same archive,
 and the confirm says `replaces the installed v1.0.0 — upgrade`. A downgrade is
@@ -82,7 +82,7 @@ for: replace `index.js` and floaty asks again, because approving code is not
 approving whatever lands in its place next. Install from a `.zip` and the dialog is
 the approval — it shows the name, the author, the version, the size, the plugin api
 version, what it replaces and every address it may fetch. A folder dropped into the
-plugins directory by hand is listed in **Plugins** with an *approve plugin* button, and
+plugins directory by hand is listed in **Plugins** with an _approve plugin_ button, and
 nothing happens until you press it and answer the native dialog that shows what the
 plugin is and may reach. This replaced the old behaviour, where any folder with a manifest ran on
 the next launch.
@@ -118,22 +118,22 @@ Two files. No build step, no dependencies, no floaty source.
 }
 ```
 
-| Field | Required | Meaning |
-| --- | --- | --- |
-| `id` | yes | Unique kind name: 2–32 chars of `a-z`, `0-9`, `-`, `_`. Must not clash with a built-in (`note`, `clock`, `app`, `file`, `folder`, `live2d`, `visualizer`, `sysmon`). Widget records are named `<id>-<n>`. |
-| `name` | yes | Shown in the settings list. |
-| `description` | no | Shown under the name. |
-| `version`, `author` | no | Shown in the settings list. |
-| `apiVersion` | yes | `1`, `2`, `3` or `4` on this build. The format is additive: 2 adds `notify`, `every`, `after` and `on` to the widget api, 3 adds `api.source` and `sources`, and 4 adds `api.style` (see the sections below). A manifest that says an older number gets the surface it was written against, and everything else works unchanged. A number *newer* than the build understands is refused, with the range it does speak. |
-| `entry` | no | Module file, default `index.js`. Must stay inside the plugin folder. |
-| `size` | yes | Size a fresh widget gets, in logical pixels (60–4000). |
-| `resizable` | no | `true` lets the user drag a size grip; `false` pins it to `size`. |
-| `minSize`, `maxSize` | no | Clamp for a resizable widget (defaults 80×60 … 2000×2000). |
-| `defaultData` | no | The `data` a new widget record starts with (an object, yours to use). |
-| `addLabel` | no | Button text in **+ New floatie** (`"+ countdown"`). Omit for no button. |
-| `layoutPriority` | no | Where the desktop layout puts it, lower first. Built-ins: live2d 1, note 2, clock 3, visualizer/sysmon 5, icon grid 10. |
-| `desktopItem` | no | Only for a widget that stands for a real file: `{ "pathKey": "target", "noun": "… floatie", "group": false }` gives it the shell verbs and a Recycle Bin delete. Such items are mirrored from the root folder, so they follow the disk (see [the desktop as a mirror](#desktop-items)) — and group them and the real files move into a new folder in the root, an app getting a shortcut written instead of having its program moved. Label them with `api.displayName(name)` so a caption reads `Arc`, not `Arc.lnk`. |
-| `sources` | no | The addresses the plugin may read, for `api.source(name)`: a list of `{ "name", "url", "every" }`. `name` is 1–32 of `a-z`, `0-9`, `-` and `_`. `url` is an `https` address on a domain name (no IP address, no `localhost`, no port but 443, no user name, no fragment), 2048 characters at most. `every` is how often it may be fetched, in whole seconds (60–86400). At most 8, and only with `"apiVersion": 3`. |
+| Field                | Required | Meaning                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| -------------------- | -------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `id`                 | yes      | Unique kind name: 2–32 chars of `a-z`, `0-9`, `-`, `_`. Must not clash with a built-in (`note`, `clock`, `app`, `file`, `folder`, `live2d`, `visualizer`, `sysmon`). Widget records are named `<id>-<n>`.                                                                                                                                                                                                                                                                                                              |
+| `name`               | yes      | Shown in the settings list.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| `description`        | no       | Shown under the name.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| `version`, `author`  | no       | Shown in the settings list.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| `apiVersion`         | yes      | `1`, `2`, `3` or `4` on this build. The format is additive: 2 adds `notify`, `every`, `after` and `on` to the widget api, 3 adds `api.source` and `sources`, and 4 adds `api.style` (see the sections below). A manifest that says an older number gets the surface it was written against, and everything else works unchanged. A number _newer_ than the build understands is refused, with the range it does speak.                                                                                                 |
+| `entry`              | no       | Module file, default `index.js`. Must stay inside the plugin folder.                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| `size`               | yes      | Size a fresh widget gets, in logical pixels (60–4000).                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| `resizable`          | no       | `true` lets the user drag a size grip; `false` pins it to `size`.                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| `minSize`, `maxSize` | no       | Clamp for a resizable widget (defaults 80×60 … 2000×2000).                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| `defaultData`        | no       | The `data` a new widget record starts with (an object, yours to use).                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| `addLabel`           | no       | Button text in **+ New floatie** (`"+ countdown"`). Omit for no button.                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| `layoutPriority`     | no       | Where the desktop layout puts it, lower first. Built-ins: live2d 1, note 2, clock 3, visualizer/sysmon 5, icon grid 10.                                                                                                                                                                                                                                                                                                                                                                                                |
+| `desktopItem`        | no       | Only for a widget that stands for a real file: `{ "pathKey": "target", "noun": "… floatie", "group": false }` gives it the shell verbs and a Recycle Bin delete. Such items are mirrored from the root folder, so they follow the disk (see [the desktop as a mirror](#desktop-items)) — and group them and the real files move into a new folder in the root, an app getting a shortcut written instead of having its program moved. Label them with `api.displayName(name)` so a caption reads `Arc`, not `Arc.lnk`. |
+| `sources`            | no       | The addresses the plugin may read, for `api.source(name)`: a list of `{ "name", "url", "every" }`. `name` is 1–32 of `a-z`, `0-9`, `-` and `_`. `url` is an `https` address on a domain name (no IP address, no `localhost`, no port but 443, no user name, no fragment), 2048 characters at most. `every` is how often it may be fetched, in whole seconds (60–86400). At most 8, and only with `"apiVersion": 3`.                                                                                                    |
 
 ### `index.js`
 
@@ -150,9 +150,9 @@ export default {
     box.style.cssText = "width:100%;height:100%;display:grid;place-items:center;color:#fff";
     root.append(box);
 
-    api.enableDrag(box, rec);       // drag the widget by `box`, position saved
+    api.enableDrag(box, rec); // drag the widget by `box`, position saved
     api.addPinMenu(box, () => rec); // right-click menu with the standard rows
-    api.log(`${id} mounted`);       // goes to floaty.log
+    api.log(`${id} mounted`); // goes to floaty.log
   },
 
   // one line next to the id in settings (optional)
@@ -175,7 +175,7 @@ export default {
 ```
 
 Settings live in one of two places, and a plugin's own card is for settings only
-*it* has (a visualizer's gain, the folder it scans). A setting that
+_it_ has (a visualizer's gain, the folder it scans). A setting that
 applies to every desktop item — gravity, bounce, the float parameters, click
 behaviour — belongs in the **Motion section**, which is where the built-ins keep
 theirs. `ctx.getSharedRow(name)` still hands you a row bound to one of those
@@ -195,23 +195,23 @@ time.
 Everything a plugin needs from floaty. Use this instead of importing floaty's
 own modules: this surface stays stable, floaty's internals do not.
 
-| Member | What it does |
-| --- | --- |
-| `api.invoke(cmd, args)` | Call any backend command, e.g. `floaty_list`, `floaty_save`, `floaty_scan_apps`. `floaty_refresh` takes `{ ids }` and remounts those widgets: the way to make floaties you moved or changed from your own widget notice their new records. |
-| `api.log(msg)` | Append to `%APPDATA%\com.floaty.app\floaty.log`. The only way to see inside the overlay — use it while developing. |
-| `api.record.load(id)` | The widget's record: `id`, `kind`, `x`, `y`, `data`. |
-| `api.record.save(rec)` | Persist it. `data` is yours. |
-| `api.enableDrag(el, rec, opts?)` | Make `el` drag the widget around (whole surface, or a title bar) **and keep the position saved**. A press only becomes a drag after ~4px of travel, so clicks still reach your own handlers, and buttons/inputs/the resize grip keep working. |
-| `api.setPos(id, x, y, {transient})` | Move the widget (keeps the desktop's hit rects in step). The widget's own position is written to its record, so a later `record.save` is not needed to make it stick; another floatie's id is the low-level move instead, and that one *does* need the save. `transient: true` says the move is scaffolding — see below. |
-| `api.setSize(id, w, h, {transient})` | Resize the widget's slot. The widget's own size is written to its record; another floatie's is the low-level resize. `transient: true` for a stretch to catch the mouse — see below. |
-| `api.addPinMenu(wrap, getRec, opts?)` | The standard right-click menu for this widget. `opts.rows(api)` adds the plugin's own rows above the standard ones — `row`, `run`, `divider`, `note`, `close`, and `swap` to draw a list in place of the commands (how the live2d model picker works). |
-| `api.addResizeHandle(wrap, rec)` | Bottom-right grip that resizes and saves the record. Its floor is the manifest's `minSize` (or the built-in kind's limit); nothing to pass. |
-| `api.removeSelf(rec)` | Remove the widget, asking first when the user enabled confirmation. |
-| `api.settings()` | Current global settings (`gravity`, `bounce`, …). |
-| `api.onSettings(cb)` | Run `cb` on every settings change, and once when the settings are first loaded. This is how a widget follows a setting — see [the note above](#indexjs). |
-| `api.watchSettings()` | Make sure the settings have been loaded once. `settings()` reads whatever is cached, and this reports nothing back to you. |
-| `api.displayName(name)` | The desktop's caption rule: `Arc.lnk` → `Arc`, while a file keeps its extension. Use it for any label that names a file. |
-| `api.monitorArea()` | The desktop area the widget may use: `{ x, y, w, h }`. Every screen, not just the primary — one overlay covers the whole arrangement, so a widget can sit or be dragged on any monitor. |
+| Member                                | What it does                                                                                                                                                                                                                                                                                                             |
+| ------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `api.invoke(cmd, args)`               | Call any backend command, e.g. `floaty_list`, `floaty_save`, `floaty_scan_apps`. `floaty_refresh` takes `{ ids }` and remounts those widgets: the way to make floaties you moved or changed from your own widget notice their new records.                                                                               |
+| `api.log(msg)`                        | Append to `%APPDATA%\com.floaty.app\floaty.log`. The only way to see inside the overlay — use it while developing.                                                                                                                                                                                                       |
+| `api.record.load(id)`                 | The widget's record: `id`, `kind`, `x`, `y`, `data`.                                                                                                                                                                                                                                                                     |
+| `api.record.save(rec)`                | Persist it. `data` is yours.                                                                                                                                                                                                                                                                                             |
+| `api.enableDrag(el, rec, opts?)`      | Make `el` drag the widget around (whole surface, or a title bar) **and keep the position saved**. A press only becomes a drag after ~4px of travel, so clicks still reach your own handlers, and buttons/inputs/the resize grip keep working.                                                                            |
+| `api.setPos(id, x, y, {transient})`   | Move the widget (keeps the desktop's hit rects in step). The widget's own position is written to its record, so a later `record.save` is not needed to make it stick; another floatie's id is the low-level move instead, and that one _does_ need the save. `transient: true` says the move is scaffolding — see below. |
+| `api.setSize(id, w, h, {transient})`  | Resize the widget's slot. The widget's own size is written to its record; another floatie's is the low-level resize. `transient: true` for a stretch to catch the mouse — see below.                                                                                                                                     |
+| `api.addPinMenu(wrap, getRec, opts?)` | The standard right-click menu for this widget. `opts.rows(api)` adds the plugin's own rows above the standard ones — `row`, `run`, `divider`, `note`, `close`, and `swap` to draw a list in place of the commands (how the live2d model picker works).                                                                   |
+| `api.addResizeHandle(wrap, rec)`      | Bottom-right grip that resizes and saves the record. Its floor is the manifest's `minSize` (or the built-in kind's limit); nothing to pass.                                                                                                                                                                              |
+| `api.removeSelf(rec)`                 | Remove the widget, asking first when the user enabled confirmation.                                                                                                                                                                                                                                                      |
+| `api.settings()`                      | Current global settings (`gravity`, `bounce`, …).                                                                                                                                                                                                                                                                        |
+| `api.onSettings(cb)`                  | Run `cb` on every settings change, and once when the settings are first loaded. This is how a widget follows a setting — see [the note above](#indexjs).                                                                                                                                                                 |
+| `api.watchSettings()`                 | Make sure the settings have been loaded once. `settings()` reads whatever is cached, and this reports nothing back to you.                                                                                                                                                                                               |
+| `api.displayName(name)`               | The desktop's caption rule: `Arc.lnk` → `Arc`, while a file keeps its extension. Use it for any label that names a file.                                                                                                                                                                                                 |
+| `api.monitorArea()`                   | The desktop area the widget may use: `{ x, y, w, h }`. Every screen, not just the primary — one overlay covers the whole arrangement, so a widget can sit or be dragged on any monitor.                                                                                                                                  |
 
 #### `apiVersion` 2
 
@@ -219,13 +219,13 @@ A manifest that says `"apiVersion": 2` gets four more members. Nothing was remov
 nothing changed shape, so a plugin written against 1 keeps working exactly as it did —
 it simply does not see these.
 
-| Member | What it does |
-| --- | --- |
+| Member                     | What it does                                                                                                                       |
+| -------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
 | `api.notify(title, body?)` | Say something in a Windows notification. Raised by floaty, not by your plugin directly, so it costs you no permission of your own. |
-| `api.every(id, ms, fn)` | Run `fn` every `ms`. The timer belongs to the widget: floaty clears it when the widget is removed or remounted. |
-| `api.after(id, ms, fn)` | The same, once, `ms` from now. |
-| `api.on(id, event, fn)` | Follow one of floaty's own events (below). Returns a function that stops listening. Cleaned up with the widget. |
-| `api.apiVersion` | `2` on this build. |
+| `api.every(id, ms, fn)`    | Run `fn` every `ms`. The timer belongs to the widget: floaty clears it when the widget is removed or remounted.                    |
+| `api.after(id, ms, fn)`    | The same, once, `ms` from now.                                                                                                     |
+| `api.on(id, event, fn)`    | Follow one of floaty's own events (below). Returns a function that stops listening. Cleaned up with the widget.                    |
+| `api.apiVersion`           | `2` on this build.                                                                                                                 |
 
 `id` is the widget record id you were mounted with — the same one
 `api.record.load` takes. Every timer and listener is keyed by it.
@@ -247,8 +247,8 @@ so (`api.every needs "apiVersion": 2 in plugin.json`), rather than a type error.
 A manifest that says `"apiVersion": 3` gets one more member, and may declare `sources`.
 Nothing it had before changed shape.
 
-| Member | What it does |
-| --- | --- |
+| Member             | What it does                                                                                                                                                                                      |
+| ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `api.source(name)` | The text of the source the manifest declares as `name`. Floaty fetches it, at most once per that source's `every`, and answers every call inside that time with the same text, or the same error. |
 
 A source is the one way a plugin reaches the internet, so it is held to the same terms
@@ -272,8 +272,8 @@ The approval lists every address so you can judge that.
 A manifest that says `"apiVersion": 4` gets one more member. Nothing it had before changed
 shape.
 
-| Member | What it does |
-| --- | --- |
+| Member               | What it does                                                                                                                                                                                                                                                |
+| -------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `api.style(id, css)` | Install a block of CSS for the widget `id`. It is applied as a constructed stylesheet, so it works in the installed build where the CSP refuses `<style>` elements a script creates. It is removed with the widget; the returned function removes it early. |
 
 A `<style>` element was the old way to style a widget, and it still works in `tauri dev`.
@@ -369,7 +369,7 @@ plugins folder as a starting point.
 picture, for a plugin that acts on the desktop instead of sitting on it: it resizes
 its own slot to the monitor area to take the mouse (the overlay is click-through
 outside a widget's own rectangle), captures strokes on a canvas, then moves the
-*other* floaties with `floaty_list`, `api.setPos` and `api.record.save` — and calls
+_other_ floaties with `floaty_list`, `api.setPos` and `api.record.save` — and calls
 `floaty_refresh` so the ones already on screen re-read their records instead of
 carrying on falling. Its two modes are the interesting part: **single** treats each
 stroke as an instruction and arranges at once, staying open so the next stroke moves
@@ -442,12 +442,12 @@ mode, and the page too — must **re-read the widget's own record first**, or cl
 the panel back where it was when the plugin mounted instead of where the user left it. The
 page re-reads before it reserves the slot; a page that moves the widget is a page that
 should not have. It must also **snapshot the panel's own place and size at that moment**
-and restore *that*: the record is the record you are restoring from, so reading the
+and restore _that_: the record is the record you are restoring from, so reading the
 destination back out of it is restoring the stretch you just undid.
 
 The surface shows the previous drawing while it is idle, in **both** modes, and drops it
 the moment a new stroke starts — what is on the surface is what is being decided now. In
-single mode the session *is* the previous path, so it clears on `pointerdown`; in multiple
+single mode the session _is_ the previous path, so it clears on `pointerdown`; in multiple
 the session is the work in progress and the earlier strokes stay part of it.
 
 ## Built-in plugins

@@ -24,8 +24,8 @@ exist, and those are the parts carrying the risk.
 ## Consequences
 
 "Strangers depend on it" is not yet defined, and the definition decides most of the
-remaining work: if it means *trustworthiness*, the failures that matter are data loss, a
-crash and a bricked update; if it means *support*, that is a promise this ADR already
+remaining work: if it means _trustworthiness_, the failures that matter are data loss, a
+crash and a bricked update; if it means _support_, that is a promise this ADR already
 rules out.
 
 The plugin API needs a stated deprecation window and a record of what changed between

@@ -14,15 +14,15 @@ CDP needs a target list, one method call at a time, and a key event — puppetee
 playwright would each be 100MB of a second browser to drive the one we are actually
 testing.
 
-| Run | What it does | Needs |
-| --- | --- | --- |
-| `npm run verify:panes` | renders every settings section from the dev server with the Tauri IPC stubbed, one Chrome per run, and fails on an exception, a console error, a pane that drew nothing, or a row wider than the window. It also forces a store notification while a slider is focused and checks that the pane does not redraw under it, keeps its scroll, and redraws once focus leaves | `npm run dev` |
-| `npm run verify:app` | checks the *running* app over its debug port: mounted slots vs records, icons that failed to load, whether the page believes it is visible, console errors | see below |
-| `npm run verify:arrangement` | sends the display-change message Windows sends, to every window, and reads the log back: the windows and pages must refit at once, and the *desktop* must not be rearranged for the reported shape until that shape has stopped changing | the running app |
-| `npm run verify:image-thumbnail` | adds four generated images as real floaties through the same path a dropped photo takes, then reads back the icon each record holds: its own picture at its own proportions within 256px, distinct bytes per file — and deletes the records on the way out | the running app |
-| `npm run verify:palette` | renders the launcher palette with its search stubbed, types into it, and asserts the keys do what they say | `npm run dev` |
-| `npm run verify:drag` | drags a real floatie from one screen to the other with real input events, then checks it arrived, landed where the pointer held it, is drawn by exactly one window, and that no file was merged on the way | see below, two screens |
-| `npm run verify:trail-page` | loads the real trail module into the real overlay with the IPC stubbed, then opens the save page and the drawing surface, escapes each, and checks the panel came back to its own size and place — and that no save along the way recorded the screen's size as the panel's | nothing; it starts its own vite |
+| Run                              | What it does                                                                                                                                                                                                                                                                                                                                                              | Needs                           |
+| -------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------- |
+| `npm run verify:panes`           | renders every settings section from the dev server with the Tauri IPC stubbed, one Chrome per run, and fails on an exception, a console error, a pane that drew nothing, or a row wider than the window. It also forces a store notification while a slider is focused and checks that the pane does not redraw under it, keeps its scroll, and redraws once focus leaves | `npm run dev`                   |
+| `npm run verify:app`             | checks the _running_ app over its debug port: mounted slots vs records, icons that failed to load, whether the page believes it is visible, console errors                                                                                                                                                                                                                | see below                       |
+| `npm run verify:arrangement`     | sends the display-change message Windows sends, to every window, and reads the log back: the windows and pages must refit at once, and the _desktop_ must not be rearranged for the reported shape until that shape has stopped changing                                                                                                                                  | the running app                 |
+| `npm run verify:image-thumbnail` | adds four generated images as real floaties through the same path a dropped photo takes, then reads back the icon each record holds: its own picture at its own proportions within 256px, distinct bytes per file — and deletes the records on the way out                                                                                                                | the running app                 |
+| `npm run verify:palette`         | renders the launcher palette with its search stubbed, types into it, and asserts the keys do what they say                                                                                                                                                                                                                                                                | `npm run dev`                   |
+| `npm run verify:drag`            | drags a real floatie from one screen to the other with real input events, then checks it arrived, landed where the pointer held it, is drawn by exactly one window, and that no file was merged on the way                                                                                                                                                                | see below, two screens          |
+| `npm run verify:trail-page`      | loads the real trail module into the real overlay with the IPC stubbed, then opens the save page and the drawing surface, escapes each, and checks the panel came back to its own size and place — and that no save along the way recorded the screen's size as the panel's                                                                                               | nothing; it starts its own vite |
 
 ## A page probe, and what it is for
 
@@ -33,8 +33,8 @@ world** — it holds exactly one record, the panel under test — which is the w
 for a probe about one widget's size: a desktop full of icons only makes the numbers harder
 to read.
 
-It exists because of a bug a unit test cannot see. `api.setPos` could say *this stretch is
-scaffolding, do not record it*; `api.setSize` could not, and since the session refactor a
+It exists because of a bug a unit test cannot see. `api.setPos` could say _this stretch is
+scaffolding, do not record it_; `api.setSize` could not, and since the session refactor a
 `setSize` on your own widget writes `data.w/h` — so a plugin covering the desktop
 overwrote its panel's size in the record, and the restore then read the screen's size back
 out of it. The report was "load, then esc, and it will not resize back".
@@ -46,7 +46,7 @@ Three things make it worth having:
   the code under test. A stubbed `api.setSize` would pass with the bug in place — which is
   exactly how this was live for so long.
 - **Both gestures, and the save.** The save page and the drawing surface stretch the slot
-  two different ways, and fixing one is the easy mistake. Neither one *saves*, so the
+  two different ways, and fixing one is the easy mistake. Neither one _saves_, so the
   drawn size recovers on its own and a probe that only looks at the slot reports a
   self-healing glitch; the record is what stays wrong, and it becomes permanent the moment
   anything saves it while the slot is still stretched. The probe forgets a saved slot
@@ -131,7 +131,7 @@ stranger. The same switch is what a developer wants when they just need the desk
 The log says which way it went — `first run: FLOATY_ROOT_CONFIRMED says true — the
 answer comes from the environment, not the store`, or `first run: the root has not been
 confirmed — the desktop waits for an answer`. `FLOATY_ROOT_CONFIRMED=0` is the other
-direction: it asks for the *unconfirmed* state on a machine that has already answered,
+direction: it asks for the _unconfirmed_ state on a machine that has already answered,
 which is how the screen itself gets probed. A probe that means to answer for good
 calls `floaty_confirm_root` with the folder the desktop is already on (or with none, which confirms the stored one). A different folder has to come from the native dialog, `floaty_pick_root`, which a probe cannot click, so a probe never adopts one.
 
@@ -143,8 +143,8 @@ stubbed, and neither page is the overlay, so neither mounts the guard.
 
 **A killed app leaves its debug port alive.** A WebView2 process survives the app and
 keeps serving `/json/list`: the targets are listed, the URLs are right, and every page is
-a corpse — evaluating in one fails with *Cannot read properties of undefined (reading
-`invoke`)*, because there is no Tauri bridge any more. `node verify/app-ready.mjs` waits
+a corpse — evaluating in one fails with _Cannot read properties of undefined (reading
+`invoke`)_, because there is no Tauri bridge any more. `node verify/app-ready.mjs` waits
 for pages that actually answer, and says which case it found; probes run against a corpse
 look like app bugs.
 
@@ -152,7 +152,7 @@ look like app bugs.
 module and the running page keeps the old one, so a probe measures yesterday's code and
 reports the fix as not working — it did, twice, and each time the "still broken" reading
 was the old arithmetic. `npm run verify:app reload` reloads every overlay page; after a
-*Rust* change the app restarts itself and the pages come back anyway.
+_Rust_ change the app restarts itself and the pages come back anyway.
 
 ## The runtime, and the world a probe runs in
 
@@ -160,7 +160,7 @@ was the old arithmetic. `npm run verify:app reload` reloads every overlay page; 
 list, one session, a key, a screenshot. The runtime owns what every probe used to write
 for itself:
 
-- **`attach()`** waits for overlay pages that are *live*. A debug port that answers is not
+- **`attach()`** waits for overlay pages that are _live_. A debug port that answers is not
   a live app (the corpse trap above), so it checks `window.__TAURI_INTERNALS__` and calls
   a dead page what it is: a probe that could not run.
 - **`until(what, check)`** is the only wait there is — a predicate with a deadline, never
@@ -192,7 +192,7 @@ Two things that come with a world of your own:
 Not every probe can have a world of its own, and the ones that cannot are worth naming. A
 fixture store starts empty — a file tile, a folder tile, nothing else — so a probe whose
 first act is "find the sysmon panel" finds nothing to look at, and a probe that verifies
-*the gap between two screens* cannot invent the screens. `drag`, `panel-drag` and `stranded`
+_the gap between two screens_ cannot invent the screens. `drag`, `panel-drag` and `stranded`
 still need the machine's own monitors for that reason, and they are also the three that move
 things a person owns. `image-thumbnail` is the fourth that touches the real desktop — it adds
 only floaties it generated itself, and deletes each record on the way out — but it needs no
@@ -213,7 +213,7 @@ Six rules, each of which was learned the hard way:
   omits makes a pane look fine here and break in the app, which is the one way a
   probe is worse than nothing. `panes.mjs` is the reference stub.
 - **Navigate with a query as well as the hash.** `Page.navigate` between two urls
-  that differ only after `#` is a *same-document* navigation, so the page is never
+  that differ only after `#` is a _same-document_ navigation, so the page is never
   rebuilt and the probe measures the previous one and reports it as stable.
 - **A key that needs a default action must be a real one.** `Input.dispatchKeyEvent`
   goes through the same pipeline as the keyboard; a synthetic `KeyboardEvent` does

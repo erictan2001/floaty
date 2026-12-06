@@ -15,10 +15,7 @@
       "csp": "default-src 'self' ipc: http://ipc.localhost asset: http://asset.localhost https://asset.localhost; script-src 'self' 'unsafe-eval' ipc: http://ipc.localhost asset: http://asset.localhost https://asset.localhost; style-src 'self'; connect-src 'self' ipc: http://ipc.localhost asset: http://asset.localhost https://asset.localhost; img-src 'self' asset: http://asset.localhost https://asset.localhost data: blob:; media-src 'self' asset: http://asset.localhost https://asset.localhost data: blob:",
       "assetProtocol": {
         "enable": true,
-        "scope": [
-          "$APPDATA/**",
-          "$RESOURCE/**"
-        ]
+        "scope": ["$APPDATA/**", "$RESOURCE/**"]
       }
     }
   },
@@ -38,9 +35,7 @@
   "plugins": {
     "updater": {
       "//": "There is no server behind the updater, so a bad release is withdrawn rather than kill-switched — the release and its latest.json are deleted and a fixed one is published (docs/adr/0002-withdraw-bad-releases.md) — which means this address has to be one that always exists, never a per-release URL.",
-      "endpoints": [
-        "https://github.com/erictan2001/floaty/releases/latest/download/latest.json"
-      ],
+      "endpoints": ["https://github.com/erictan2001/floaty/releases/latest/download/latest.json"],
       "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDVEMzREREEzMjkzMzY4QUIKUldTcmFETXBvOTAwWFNMVVBKdGNNazdkUlYrTzNVZytaVTBvZXlaRjNZV3RUb1N0OFhmcGdCRGgK",
       "windows": {
         "installMode": "passive"

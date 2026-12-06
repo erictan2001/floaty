@@ -5,11 +5,11 @@ step, no dependencies, and nothing but the documented `api` object. Each folder
 is a plugin you can copy into floaty as it stands, and each is written to be
 read.
 
-| Example | What it is | What it is worth reading for |
-| --- | --- | --- |
-| [countdown](countdown) | a widget that keeps to itself: counts down to a moment you name and pick | a whole widget in ~200 commented lines — two fields edited in place (a text field and a date picker, with the focus rules between them written out), state in the record, a timer floaty owns (`api.every`), and the standard drag / menu / resize affordances |
-| [trail](trail) | a widget that acts on the desktop: draw a path and the floaties line up along it | the harder half — taking the mouse away from the desktop, moving *other* widgets, and arrangements you can save and load back |
-| [zen](zen) | a widget that reads from the internet: a line from GitHub's Zen, fetched every five minutes | the one outside request a plugin may make — the address is declared in `plugin.json` and approved with the plugin, and the widget asks for it by name |
+| Example                | What it is                                                                                  | What it is worth reading for                                                                                                                                                                                                                                   |
+| ---------------------- | ------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [countdown](countdown) | a widget that keeps to itself: counts down to a moment you name and pick                    | a whole widget in ~200 commented lines — two fields edited in place (a text field and a date picker, with the focus rules between them written out), state in the record, a timer floaty owns (`api.every`), and the standard drag / menu / resize affordances |
+| [trail](trail)         | a widget that acts on the desktop: draw a path and the floaties line up along it            | the harder half — taking the mouse away from the desktop, moving _other_ widgets, and arrangements you can save and load back                                                                                                                                  |
+| [zen](zen)             | a widget that reads from the internet: a line from GitHub's Zen, fetched every five minutes | the one outside request a plugin may make — the address is declared in `plugin.json` and approved with the plugin, and the widget asks for it by name                                                                                                          |
 
 ## Installing one
 

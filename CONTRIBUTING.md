@@ -24,12 +24,14 @@ This project adheres to the Contributor Covenant Code of Conduct. By participati
 ### Initial Setup
 
 1. Fork and clone the repository:
+
    ```powershell
    git clone https://github.com/erictan2001/floaty.git
    cd floaty
    ```
 
 2. Install dependencies:
+
    ```powershell
    npm install
    ```
@@ -66,6 +68,7 @@ cargo clippy --manifest-path src-tauri/Cargo.toml -- -D warnings
 ```
 
 For testing settings panes headlessly:
+
 ```powershell
 npm run verify:panes
 ```
@@ -94,17 +97,21 @@ See [verify/README.md](verify/README.md) for details on the headless Chrome DevT
 ## Guidelines for Changes
 
 ### 1. File & Desktop Safety
+
 - **Never manipulate real user files during unit tests or probes.** Use isolated test fixtures (e.g. `tempfile::TempDir` in Rust, or `Fixture` in `verify/runtime.mjs`).
 - Never perform silent or destructive operations on disk outside the configured `files_root`.
 
 ### 2. Architecture & Modules
+
 - The Rust backend owns disk operations, Windows shell integration, monitor coordinate mappings, and persistent records.
 - The TypeScript frontend owns widget DOM rendering, animations, and hit-testing rectangles.
 - Consult [docs/CONCEPTS.md](docs/CONCEPTS.md) and [docs/DEVELOPING.md](docs/DEVELOPING.md) to understand core invariants.
 - If proposing architectural changes, check existing ADRs in [docs/adr/](docs/adr/).
 
 ### 3. Commit Conventions
+
 We follow Conventional Commits format:
+
 - `feat(scope): description`
 - `fix(scope): description`
 - `docs(scope): description`

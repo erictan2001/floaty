@@ -15,7 +15,7 @@ system monitor. Widgets are made by Floaty; files are found in the watched folde
 the plugin that provides it: `note`, `clock`, `live2d`, `visualizer`, `sysmon`. (Code:
 `PluginDef.id`, `BUILTINS`.)
 
-**plugin** - a *source* of kinds. A built-in plugin ships inside Floaty; a third-party
+**plugin** - a _source_ of kinds. A built-in plugin ships inside Floaty; a third-party
 plugin is a folder under the app-data `plugins/` directory with a `plugin.json`. A plugin
 is never a thing on the desktop - the widget it creates is. One validator reads a
 `plugin.json` — `plugins::read_plugin` — and the examples under `examples/plugins` are
@@ -41,7 +41,7 @@ given again. Built-ins are Floaty's own code and need none. (Code: `plugin_trust
 
 **native approval** - a yes or no that a plugin's install, approval or removal needs from the person, asked in a dialog the backend raises. The page starts the action and cannot answer the dialog. (Code: `native_confirm`.)
 
-**plugin source** - an outside address a plugin declares under `sources` in its manifest and reads with `api.source(name)`. Floaty fetches it, at most once per the source's `every`; the page never supplies the address. Not the *source* of a plugin's kinds, which is the word above. (Code: `plugin_source`.)
+**plugin source** - an outside address a plugin declares under `sources` in its manifest and reads with `api.source(name)`. Floaty fetches it, at most once per the source's `every`; the page never supplies the address. Not the _source_ of a plugin's kinds, which is the word above. (Code: `plugin_source`.)
 
 **overlay** - the transparent, full-screen, always-at-the-bottom window per monitor that
 draws every floatie. One per screen; not the desktop itself.
@@ -77,7 +77,7 @@ file, folder or plugin's content. (Code: `scenes::plan_scene_apply`, `floaty_sce
 
 **focus session** - the one pomodoro state every clock shows and the launcher can start:
 phase, running or paused, remaining time, focus and break lengths, and completed rounds.
-Not a floatie *session* (above): there is one per app, it lives in memory, and restarting
+Not a floatie _session_ (above): there is one per app, it lives in memory, and restarting
 Floaty ends it. (Code: `focus`.)
 
 **palette command** - a launcher row for a query that begins with `>`. The backend builds

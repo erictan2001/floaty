@@ -250,7 +250,8 @@ export default {
     const HINT = "single arranges as you draw; multiple waits for done";
     const PAGE = 9;
     const saves = () => (Array.isArray(rec.data.saves) ? rec.data.saves : []);
-    const quickSlot = () => (rec.data.quick && Array.isArray(rec.data.quick.paths) ? rec.data.quick : null);
+    const quickSlot = () =>
+      rec.data.quick && Array.isArray(rec.data.quick.paths) ? rec.data.quick : null;
     const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
     const clonePaths = (paths) => JSON.parse(JSON.stringify(paths));
     const when = (at) => {
@@ -323,7 +324,12 @@ export default {
         flash("nothing arranged yet — draw a path first");
         return;
       }
-      const entry = { name, at: Date.now(), paths: clonePaths(paths), thumb: await thumbnail(paths) };
+      const entry = {
+        name,
+        at: Date.now(),
+        paths: clonePaths(paths),
+        thumb: await thumbnail(paths),
+      };
       if (into === "quick") rec.data.quick = entry;
       else rec.data.saves = [...saves(), entry];
       await api.record.save(rec);
@@ -481,7 +487,9 @@ export default {
         name.textContent = entry ? entry.name : "empty";
         const meta = document.createElement("span");
         meta.className = "tr-card-meta";
-        meta.textContent = entry ? `${plural(entry.paths.length, "trail")} · ${when(entry.at)}` : "\u00a0";
+        meta.textContent = entry
+          ? `${plural(entry.paths.length, "trail")} · ${when(entry.at)}`
+          : "\u00a0";
         pick.append(name, meta);
         // renaming happens on the card itself: the name becomes the input
         const startRename = () => {
@@ -664,7 +672,9 @@ export default {
     const lengths = (points) => {
       const cum = [0];
       for (let i = 1; i < points.length; i++) {
-        cum.push(cum[i - 1] + Math.hypot(points[i].x - points[i - 1].x, points[i].y - points[i - 1].y));
+        cum.push(
+          cum[i - 1] + Math.hypot(points[i].x - points[i - 1].x, points[i].y - points[i - 1].y),
+        );
       }
       return cum;
     };
@@ -712,7 +722,10 @@ export default {
     };
 
     const overlaps = (a, b) =>
-      a.x < b.x + b.w + GAP && b.x < a.x + a.w + GAP && a.y < b.y + b.h + GAP && b.y < a.y + a.h + GAP;
+      a.x < b.x + b.w + GAP &&
+      b.x < a.x + a.w + GAP &&
+      a.y < b.y + b.h + GAP &&
+      b.y < a.y + a.h + GAP;
 
     // ---------- drawing mode ----------
 
@@ -777,7 +790,8 @@ export default {
       const dpr = window.devicePixelRatio || 1;
       canvas.width = Math.round(area.w * dpr);
       canvas.height = Math.round(area.h * dpr);
-      canvas.style.cssText = `position:fixed;left:0;top:0;width:${area.w}px;height:${area.h}px;` +
+      canvas.style.cssText =
+        `position:fixed;left:0;top:0;width:${area.w}px;height:${area.h}px;` +
         `z-index:2147483000;cursor:crosshair;touch-action:none`;
       const ctx = canvas.getContext("2d");
       ctx.scale(dpr, dpr);
@@ -1123,11 +1137,20 @@ export default {
             at,
             w: entry.w,
             h: entry.h,
-            x: Math.min(Math.max(p.x - entry.w / 2, area.x + EDGE), area.x + area.w - entry.w - EDGE),
-            y: Math.min(Math.max(p.y - entry.h / 2, area.y + EDGE), area.y + area.h - entry.h - EDGE),
+            x: Math.min(
+              Math.max(p.x - entry.w / 2, area.x + EDGE),
+              area.x + area.w - entry.w - EDGE,
+            ),
+            y: Math.min(
+              Math.max(p.y - entry.h / 2, area.y + EDGE),
+              area.y + area.h - entry.h - EDGE,
+            ),
           };
         };
-        const centreOf = (entry) => ({ x: entry.rec.x + entry.w / 2, y: entry.rec.y + entry.h / 2 });
+        const centreOf = (entry) => ({
+          x: entry.rec.x + entry.w / 2,
+          y: entry.rec.y + entry.h / 2,
+        });
         const searchClearCandidate = (path, cum, spot, entry, others, picky) => {
           const clash = (r) => others.some((o) => o.trail !== entry.trail && overlaps(o, r));
           const cramped = (r) => others.some((o) => o.trail === entry.trail && overlaps(o, r));
