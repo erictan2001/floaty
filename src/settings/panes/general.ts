@@ -142,6 +142,7 @@ export const generalPane: Pane = {
     idleInput.min = "0";
     idleInput.max = String(IDLE_MINUTES_MAX);
     idleInput.step = "1";
+    idleInput.setAttribute("aria-label", "Idle minutes before quieting");
     idleInput.value = String(settings().idle_minutes);
     // The backend clamps this to 0..600, so write it, then show what is actually
     // in force rather than the number that was typed.
@@ -297,7 +298,7 @@ export const generalPane: Pane = {
 
     const arrange = group(
       "Arrange and undo",
-      "Tidy lines the icons up on the grid — pinned ones in rows from the top, the rest stacked up from the floor, which is where gravity would leave them anyway. Panels and notes keep their places. **Ctrl+Alt+Z** from anywhere undoes the last change: a moved icon, a grouping, an ungroup, a tidy, a recycled file.",
+      "Tidy lines the icons up on the grid — pinned ones in rows from the top, the rest stacked up from the floor, which is where gravity would leave them anyway. Panels and notes keep their places. Ctrl+Alt+Z from anywhere undoes the last change (Ctrl+Alt+Shift+Z redoes): a moved icon, a grouping, an ungroup, a tidy, a recycled file.",
     );
     watchTidy();
     const arrangeRow = actionRow();

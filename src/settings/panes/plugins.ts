@@ -120,12 +120,16 @@ function pluginCard(entry: PluginManifestEntry): HTMLElement {
   if (meta) text.append(el("span", "set-meta", meta));
   head.append(
     text,
-    switchInput(entry.enabled, (on, input) => {
-      input.disabled = true;
-      void setPluginEnabled(entry.id, on).finally(() => {
-        input.disabled = false;
-      });
-    }),
+    switchInput(
+      entry.enabled,
+      (on, input) => {
+        input.disabled = true;
+        void setPluginEnabled(entry.id, on).finally(() => {
+          input.disabled = false;
+        });
+      },
+      `Enable ${entry.name}`,
+    ),
   );
   item.append(head);
 

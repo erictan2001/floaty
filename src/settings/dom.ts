@@ -91,11 +91,13 @@ export function textBlock(label: string, hint?: string): HTMLElement {
 export function switchInput(
   checked: boolean,
   onChange: (value: boolean, input: HTMLInputElement) => void,
+  ariaLabel?: string,
 ): HTMLLabelElement {
   const wrap = el("label", "set-switch");
   const input = el("input", "");
   input.type = "checkbox";
   input.checked = checked;
+  if (ariaLabel) input.setAttribute("aria-label", ariaLabel);
   input.addEventListener("change", () => onChange(input.checked, input));
   wrap.append(input, el("span", "set-switch-track"));
   return wrap;
@@ -110,7 +112,7 @@ export function toggleCard(
 ): HTMLElement {
   const item = card(true);
   const row = el("div", "set-row");
-  row.append(textBlock(label, hint), switchInput(checked, onChange));
+  row.append(textBlock(label, hint), switchInput(checked, onChange, label));
   item.append(row);
   return item;
 }

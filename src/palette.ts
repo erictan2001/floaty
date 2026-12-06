@@ -103,6 +103,7 @@ function draw(): void {
 
 function hitRow(hit: PaletteHit, index: number): HTMLElement {
   const row = el("div", "palette-hit");
+  row.id = `palette-opt-${index}`;
   row.setAttribute("role", "option");
   row.setAttribute("aria-selected", "false");
   row.append(hit.icon ? iconImage(hit) : letterTile(hit.title));
@@ -148,6 +149,14 @@ function paint(): void {
     row.classList.toggle("selected", on);
     row.setAttribute("aria-selected", on ? "true" : "false");
   });
+  if (input) {
+    if (selected >= 0 && rows[selected]) {
+      input.setAttribute("aria-activedescendant", rows[selected].id);
+    } else {
+      input.removeAttribute("aria-activedescendant");
+    }
+    input.setAttribute("aria-expanded", hits.length > 0 ? "true" : "false");
+  }
   // `nearest` and not `center`: a list that is already showing the row must not
   // jump under the cursor
   rows[selected]?.scrollIntoView({ block: "nearest" });
@@ -183,7 +192,11 @@ function hide(): void {
 
 /** Empty the palette: the query box, the rows, and any note still on screen. */
 function blank(): void {
-  if (input) input.value = "";
+  if (input) {
+    input.value = "";
+    input.removeAttribute("aria-activedescendant");
+    input.setAttribute("aria-expanded", "false");
+  }
   hits = [];
   rows = [];
   selected = -1;
@@ -260,9 +273,15 @@ export function mountPalette(root: HTMLElement): void {
   input.spellcheck = false;
   input.autocomplete = "off";
   input.placeholder = "launch an app, open a file, or type > for commands";
+  input.setAttribute("role", "combobox");
+  input.setAttribute("aria-autocomplete", "list");
+  input.setAttribute("aria-controls", "palette-results");
+  input.setAttribute("aria-expanded", "false");
+  input.setAttribute("aria-label", "Search apps, files, and commands");
   searchRow.append(input);
 
   list = el("div", "palette-list");
+  list.id = "palette-results";
   list.setAttribute("role", "listbox");
   noteLine = el("p", "palette-note", "");
   panel.append(searchRow, list, noteLine);
