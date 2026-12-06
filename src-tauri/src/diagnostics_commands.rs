@@ -22,10 +22,10 @@ pub(crate) async fn floaty_diagnostics(app: AppHandle) -> diagnostics::Report {
     let mut backups = 0;
     if let Ok(entries) = fs::read_dir(&dir) {
         for entry in entries.filter_map(|e| e.ok()) {
-            if entry
-                .file_name()
-                .to_string_lossy()
-                .starts_with("floaty-store.json.")
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name == "floaty-store.bak"
+                || name.starts_with("floaty-store.json.")
+                || name.ends_with(".store.bak")
             {
                 backups += 1;
                 store_bytes += entry.metadata().map(|m| m.len()).unwrap_or(0);
@@ -36,7 +36,7 @@ pub(crate) async fn floaty_diagnostics(app: AppHandle) -> diagnostics::Report {
     let icon_dir = icons_dir(&app);
     let (icon_files, icon_bytes) = diagnostics::dir_size(&icon_dir);
 
-    let (installed, rejected) = plugins::install_from(&plugins_dir(&app));
+    let (installed, rejected) = plugins::scan_dir_readonly(&plugins_dir(&app));
 
     let records = store::with(&app, |s| s.count() as u64);
 

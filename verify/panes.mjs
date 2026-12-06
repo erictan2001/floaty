@@ -96,7 +96,8 @@ export const STUB = `(() => {
         widget("clock-5", "clock", {}),
         widget("trail-6", "trail", { paths: [] }),
       ];
-      case "floaty_plugins_dir": return "C:\\\\Users\\\\erict\\\\AppData\\\\Roaming\\\\com.floaty.app\\\\plugins";
+      case "floaty_pick_root": return settings.files_root;
+      case "floaty_pick_live2d_root": return settings.live2d_root;
       case "floaty_scan_apps": return [
         { name: "Arc", path: "C:\\\\Arc.lnk", source: "Start Menu" },
         { name: "Visual Studio Code", path: "C:\\\\Code.lnk", source: "Desktop" },

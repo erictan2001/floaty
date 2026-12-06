@@ -266,11 +266,6 @@ function ensureForwarded(name: PluginEventName): void {
   }).catch((e: unknown) => widgetApi.log(`[plugin] could not follow "${name}": ${String(e)}`));
 }
 
-/** What a v1 plugin gets instead of the new members: a sentence, not silence. */
-const notInV1 = (what: string) => () => {
-  throw new Error(`${what} needs "apiVersion": 2 in plugin.json`);
-};
-
 export interface WidgetControlContext {
   /** Safely run an asynchronous backend invocation with error reporting */
   safe: <T>(label: string, fn: () => Promise<T>) => Promise<T | undefined>;
@@ -301,7 +296,7 @@ export interface PluginSettingsContext {
   /** Request refreshing the widget list on the settings page */
   refreshWidgets: () => Promise<void>;
   /** Save modified global settings */
-  updateSettings: (patch: Partial<FloatSettings>) => Promise<void>;
+  updateSettings: (patch: Partial<FloatSettings>, opts?: { now?: boolean }) => Promise<void>;
 }
 
 export interface FloatyPlugin {
@@ -486,9 +481,9 @@ const BUILTINS: FloatyPlugin[] = [
 ];
 
 /**
- * Commands that third-party plugins are permitted to invoke.
- * Destructive operations (like `floaty_delete`, `floaty_install_plugin`, shell execution)
- * are excluded to sandbox third-party plugin execution.
+ * Convenience allowlist passed to third-party plugins via `api.invoke`.
+ * Note: approved third-party plugins execute inside Floaty's own webview realm rather than
+ * an OS-isolated sandbox; `ALLOWED_PLUGIN_COMMANDS` restricts only the normal `api.invoke` helper.
  */
 export const ALLOWED_PLUGIN_COMMANDS: ReadonlySet<string> = new Set([
   "floaty_log",

@@ -70,9 +70,8 @@ function draw(): void {
 
   const browse = action("browse", async () => {
     try {
-      const { open } = await import("@tauri-apps/plugin-dialog");
-      const picked = await open({ directory: true, multiple: false });
-      if (typeof picked !== "string" || !picked) return;
+      const picked = await invoke<string>("floaty_pick_root");
+      if (!picked) return;
       const previous = rootPath;
       setPath(picked);
       // `now`: the sync below has to see the folder the backend just stored

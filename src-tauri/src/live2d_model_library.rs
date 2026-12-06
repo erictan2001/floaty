@@ -181,14 +181,19 @@ pub(crate) fn scan_models_blocking(root: String) -> Vec<Live2dModelEntry> {
 }
 
 #[tauri::command]
-pub(crate) async fn floaty_scan_models(root: String, app: AppHandle) -> Vec<Live2dModelEntry> {
-    // Listing a folder adds nothing to the asset scope: the saved Live2D folder is already in
-    // it, and a model is only loaded from there.
+pub(crate) async fn floaty_scan_models(
+    root: String,
+    app: AppHandle,
+) -> Result<Vec<Live2dModelEntry>, String> {
+    let stored = load_settings(&app).live2d_root;
+    if !root.trim().is_empty() && !is_live2d_root_allowed(&root, &stored) {
+        return Err("choose the Live2D models folder in the dialog first".into());
+    }
     let out = tauri::async_runtime::spawn_blocking(move || scan_models_blocking(root))
         .await
         .unwrap_or_default();
     log_line(&app, &format!("model scan found {} models", out.len()));
-    out
+    Ok(out)
 }
 
 #[tauri::command]

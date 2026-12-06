@@ -76,10 +76,13 @@ pub(crate) struct FloatSettings {
     #[serde(default = "default_idle_minutes")]
     pub(crate) idle_minutes: u32,
     /// Plugin id -> the fingerprint of the folder the user approved, for plugins
-    /// they installed themselves. A plugin whose files have changed since is asked
-    /// about again: approving code is not approving whatever replaces it later.
+    /// they installed themselves.
     #[serde(default)]
     pub(crate) plugin_trust: std::collections::HashMap<String, String>,
+    /// True once pre-trust installed plugins have been migrated so newly dropped
+    /// plugins cannot be silently auto-approved on subsequent launches.
+    #[serde(default)]
+    pub(crate) plugin_trust_migrated: bool,
     /// system monitor sample period (milliseconds)
     #[serde(default = "default_sysmon_interval")]
     pub(crate) sysmon_interval: f64,
@@ -203,7 +206,13 @@ pub(crate) fn root_preview(root: &str, confirmed: bool) -> RootGuard {
 pub(crate) fn floaty_root_guard(root: String, app: AppHandle) -> RootGuard {
     let settings = load_settings(&app);
     let confirmed = root_confirmed_for_this_launch(&settings);
-    let asked = if root.trim().is_empty() {
+    let picked = PICKED_ROOT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let asked = if root.trim().is_empty()
+        || !is_allowed_root_change(&root, &settings.files_root, &picked)
+    {
         settings.files_root
     } else {
         root
@@ -211,15 +220,33 @@ pub(crate) fn floaty_root_guard(root: String, app: AppHandle) -> RootGuard {
     root_preview(&asked, confirmed)
 }
 
-/// The user has answered the first-run question: adopt this folder as the desktop.
-///
-/// `root` is the folder the screen was showing, when the user picked one there instead
-/// of pointing at it from the settings window. The flag is set whatever the answer was
-/// about the folder — "there is nothing in it yet" is still an answer, and the next
-/// root the user picks is a *change*, which warns and proceeds rather than blocking.
-/// The folder the first-run screen picked in the native dialog. `floaty_confirm_root` adopts
-/// only that folder, or the one already stored, so the page cannot name a desktop folder.
+/// The folder the first-run screen or settings picked in the native dialog.
 static PICKED_ROOT: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+/// The Live2D model library folder picked in the native dialog.
+static PICKED_LIVE2D_ROOT: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+pub(crate) fn is_allowed_root_change(asked: &str, stored: &str, picked: &str) -> bool {
+    let asked = asked.trim();
+    asked.is_empty()
+        || same_path(asked, stored)
+        || (!picked.trim().is_empty() && same_path(asked, picked))
+}
+
+pub(crate) fn is_files_root_allowed(asked: &str, stored: &str) -> bool {
+    let picked = PICKED_ROOT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    is_allowed_root_change(asked, stored, &picked)
+}
+
+pub(crate) fn is_live2d_root_allowed(asked: &str, stored: &str) -> bool {
+    let picked = PICKED_LIVE2D_ROOT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    is_allowed_root_change(asked, stored, &picked)
+}
 
 /// Ask for the desktop's folder in a native dialog. The answer is only shown on the first-run
 /// screen: nothing is adopted until `floaty_confirm_root`.
@@ -238,7 +265,32 @@ pub(crate) async fn floaty_pick_root(app: AppHandle) -> String {
     .ok()
     .flatten()
     .unwrap_or_default();
-    *PICKED_ROOT.lock().unwrap_or_else(|e| e.into_inner()) = picked.clone();
+    if !picked.trim().is_empty() {
+        *PICKED_ROOT.lock().unwrap_or_else(|e| e.into_inner()) = picked.clone();
+    }
+    picked
+}
+
+/// Ask for the Live2D models folder in a native dialog so arbitrary drive roots
+/// cannot be added to `asset:` scope without user confirmation.
+#[tauri::command]
+pub(crate) async fn floaty_pick_live2d_root(app: AppHandle) -> String {
+    use tauri_plugin_dialog::DialogExt;
+    let picked = tauri::async_runtime::spawn_blocking(move || {
+        let _one = crate::DIALOG_GATE.lock().unwrap_or_else(|e| e.into_inner());
+        app.dialog()
+            .file()
+            .blocking_pick_folder()
+            .and_then(|folder| folder.into_path().ok())
+            .map(|path| path.to_string_lossy().into_owned())
+    })
+    .await
+    .ok()
+    .flatten()
+    .unwrap_or_default();
+    if !picked.trim().is_empty() {
+        *PICKED_LIVE2D_ROOT.lock().unwrap_or_else(|e| e.into_inner()) = picked.clone();
+    }
     picked
 }
 
@@ -373,13 +425,27 @@ pub(crate) fn settings_file(app: &AppHandle) -> std::path::PathBuf {
     app_data_dir(app).join("floaty-settings.json")
 }
 
+/// Serialises reads/writes of `floaty-settings.json` and guards its in-memory cache.
+static SETTINGS_IO_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static SETTINGS_CACHE: std::sync::Mutex<
+    Option<(
+        std::path::PathBuf,
+        Option<std::time::SystemTime>,
+        FloatSettings,
+    )>,
+> = std::sync::Mutex::new(None);
+
+fn file_mtime(path: &std::path::Path) -> Option<std::time::SystemTime> {
+    std::fs::metadata(path).ok().and_then(|m| m.modified().ok())
+}
+
 /// Write the settings the way the settings pane does — pretty JSON, written
 /// atomically — for the few commands that change them on their own.
 ///
-/// The previous good copy is kept as `floaty-settings.bak` after a successful
-/// write. `read_json_with_backup` already knows how to read that name; before
-/// this, nothing ever wrote it, so one wrong-typed field reset every setting.
+/// The previous *valid* copy is kept as `floaty-settings.bak` before writing the new
+/// file atomically, so an interrupted or malformed save never overwrites a good backup.
 pub(crate) fn write_settings(app: &AppHandle, settings: &FloatSettings) {
+    let _io = SETTINGS_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if SETTINGS_READ_ONLY.load(std::sync::atomic::Ordering::SeqCst) {
         log_line(
             app,
@@ -391,13 +457,19 @@ pub(crate) fn write_settings(app: &AppHandle, settings: &FloatSettings) {
         return;
     };
     let path = settings_file(app);
+    // Preserve the prior valid file as `.bak` before replacing it.
+    if let Ok(prior) = std::fs::read_to_string(&path) {
+        if !prior.trim().is_empty() && serde_json::from_str::<serde_json::Value>(&prior).is_ok() {
+            let _ = std::fs::copy(&path, path.with_extension("bak"));
+        }
+    }
     if !write_text_atomic(&path, &json) {
         log_line(app, "settings: write failed");
         return;
     }
-    // The .bak is the last *successful* settings file, not whatever malformed
-    // text the main file held before this save.
-    let _ = std::fs::copy(&path, path.with_extension("bak"));
+    if let Ok(mut cache) = SETTINGS_CACHE.lock() {
+        *cache = Some((path.clone(), file_mtime(&path), settings.clone()));
+    }
 }
 
 /// Fold the settings a file written before the float sliders were made honest.
@@ -437,15 +509,34 @@ pub(crate) fn migrate_float_settings(value: &mut serde_json::Value) {
 
 pub(crate) fn load_settings(app: &AppHandle) -> FloatSettings {
     let path = settings_file(app);
+    let mtime = file_mtime(&path);
+    if let Ok(cache) = SETTINGS_CACHE.lock() {
+        if let Some((cached_path, cached_mtime, cached)) = cache.as_ref() {
+            if *cached_path == path && *cached_mtime == mtime {
+                return cached.clone();
+            }
+        }
+    }
+
+    let _io = SETTINGS_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut read_error = false;
     // An unreadable file is not a settings file with defaults: writing the
     // defaults would replace the values the app could not read. Keep the file
-    // and stay read-only until the next launch.
-    if path.exists() && std::fs::read_to_string(&path).is_err() {
-        SETTINGS_READ_ONLY.store(true, std::sync::atomic::Ordering::SeqCst);
-        log_line(
-            app,
-            "settings: the existing file could not be read; using defaults read-only",
-        );
+    // and stay read-only until it becomes readable again.
+    if path.exists() {
+        match std::fs::read_to_string(&path) {
+            Ok(_) => SETTINGS_READ_ONLY.store(false, std::sync::atomic::Ordering::SeqCst),
+            Err(_) => {
+                read_error = true;
+                SETTINGS_READ_ONLY.store(true, std::sync::atomic::Ordering::SeqCst);
+                log_line(
+                    app,
+                    "settings: the existing file could not be read; using defaults read-only",
+                );
+            }
+        }
+    } else {
+        SETTINGS_READ_ONLY.store(false, std::sync::atomic::Ordering::SeqCst);
     }
     // Read through `Value` first so an old file can be migrated; anything that
     // is not an object falls back to the plain typed read below.
@@ -456,7 +547,7 @@ pub(crate) fn load_settings(app: &AppHandle) -> FloatSettings {
         })
         .and_then(|value| serde_json::from_value::<FloatSettings>(value).ok())
         .or_else(|| read_json_with_backup::<FloatSettings>(&path).map(|(s, _)| s));
-    match parsed {
+    let resolved = match parsed {
         Some(s) => FloatSettings {
             single_click: if s.single_click.is_empty() {
                 default_single_click()
@@ -504,10 +595,17 @@ pub(crate) fn load_settings(app: &AppHandle) -> FloatSettings {
             quiet_when_idle: default_true(),
             idle_minutes: default_idle_minutes(),
             plugin_trust: std::collections::HashMap::new(),
+            plugin_trust_migrated: false,
             icon_pipeline: default_icon_pipeline(),
             root_confirmed: false,
         },
+    };
+    if !read_error {
+        if let Ok(mut cache) = SETTINGS_CACHE.lock() {
+            *cache = Some((path, mtime, resolved.clone()));
+        }
     }
+    resolved
 }
 
 #[tauri::command]
@@ -534,8 +632,16 @@ pub(crate) fn floaty_set_settings(settings: FloatSettings, app: AppHandle) -> Fl
             "drop" | "nothing" => settings.double_click,
             _ => "launch".to_string(),
         },
-        live2d_root: settings.live2d_root,
-        files_root: settings.files_root,
+        live2d_root: if is_live2d_root_allowed(&settings.live2d_root, &stored.live2d_root) {
+            settings.live2d_root
+        } else {
+            stored.live2d_root.clone()
+        },
+        files_root: if is_files_root_allowed(&settings.files_root, &stored.files_root) {
+            settings.files_root
+        } else {
+            stored.files_root.clone()
+        },
         disabled: settings.disabled,
         stay_on_desktop: settings.stay_on_desktop,
         start_on_boot: settings.start_on_boot,
@@ -564,6 +670,7 @@ pub(crate) fn floaty_set_settings(settings: FloatSettings, app: AppHandle) -> Fl
         // The approvals are the backend's own bookkeeping, like icon_pipeline: a
         // settings form that does not show them must not be able to clear them.
         plugin_trust: stored.plugin_trust.clone(),
+        plugin_trust_migrated: stored.plugin_trust_migrated,
         icon_pipeline: stored_pipeline.max(settings.icon_pipeline),
         // ...and so is the first-run answer (ADR 0004): the settings window has no
         // row for it, so a save from there must not be able to put the guard back
@@ -636,4 +743,21 @@ pub(crate) fn floaty_set_settings(settings: FloatSettings, app: AppHandle) -> Fl
     // seconds, so a change here is what it notices.
     set_presence_rules(rules_from(&s));
     s
+}
+
+#[cfg(test)]
+mod root_guard_tests {
+    use super::*;
+
+    #[test]
+    fn root_changes_require_stored_or_dialog_picked_path() {
+        assert!(is_allowed_root_change("", r"C:\Desktop", ""));
+        assert!(is_allowed_root_change(r"c:/desktop/", r"C:\Desktop", ""));
+        assert!(!is_allowed_root_change(r"C:\", r"C:\Desktop", ""));
+        assert!(is_allowed_root_change(
+            r"D:\Models",
+            r"C:\Live2D",
+            r"D:\Models"
+        ));
+    }
 }

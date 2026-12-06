@@ -546,7 +546,9 @@ fn validate_entry_path(
         || entry_rel_path.components().any(|c| {
             matches!(
                 c,
-                std::path::Component::ParentDir | std::path::Component::RootDir
+                std::path::Component::Prefix(_)
+                    | std::path::Component::ParentDir
+                    | std::path::Component::RootDir
             )
         })
     {
@@ -559,6 +561,15 @@ fn validate_entry_path(
         return Err(format!(
             "entry {entry_rel:?} does not exist in the plugin folder"
         ));
+    }
+    if let (Ok(canon_dir), Ok(canon_entry)) =
+        (std::fs::canonicalize(dir), std::fs::canonicalize(&entry))
+    {
+        if !canon_entry.starts_with(&canon_dir) {
+            return Err(format!(
+                "entry {entry_rel:?} points outside the plugin folder"
+            ));
+        }
     }
     Ok(entry)
 }
@@ -869,7 +880,8 @@ fn list_plugin_dirs(dir: &std::path::Path) -> Result<Vec<std::path::PathBuf>, St
 /// that want to show one ask `labels`. It used to hand back `"countdown v1.2.0"`, so the
 /// one caller that wanted the id split the string it was given — a display form standing
 /// in for data, with the parse as the receipt.
-pub fn install_from(dir: &std::path::Path) -> (Vec<InstalledPlugin>, Vec<String>) {
+/// Read installed plugins from `dir` without mutating `INSTALLED` (used by diagnostics).
+pub fn scan_dir_readonly(dir: &std::path::Path) -> (Vec<InstalledPlugin>, Vec<String>) {
     let mut rejected = Vec::new();
     let mut loaded: Vec<InstalledPlugin> = Vec::new();
 
@@ -907,6 +919,12 @@ pub fn install_from(dir: &std::path::Path) -> (Vec<InstalledPlugin>, Vec<String>
             }
         }
     }
+
+    (loaded, rejected)
+}
+
+pub fn install_from(dir: &std::path::Path) -> (Vec<InstalledPlugin>, Vec<String>) {
+    let (loaded, rejected) = scan_dir_readonly(dir);
 
     if let Ok(mut guard) = INSTALLED.write() {
         *guard = loaded.clone();

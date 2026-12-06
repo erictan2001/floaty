@@ -53,42 +53,35 @@ pub(crate) fn plugin_listing(app: &AppHandle) -> Vec<PluginInfo> {
     })
 }
 
-/// Approve what was already on the desktop before approvals existed.
-///
-/// The trust model arrived after these plugins did: their folders were installed
-/// without a fingerprint being recorded, so on the first launch with it every one of
-/// them reads as "not approved" and its widgets stop mounting — code the user chose
-/// and has been looking at for months. A plugin that has a floatie of its kind on the
-/// desktop is recorded as approved once, from the files it is running from.
-///
-/// A folder with no floaties is left alone: that is the case where "it appeared and
-/// nobody approved it" is exactly the thing worth asking about.
+/// Approve what was already on the desktop before approvals existed (one-shot upgrade).
 pub(crate) fn migrate_plugin_trust(app: &AppHandle) {
-    let dir = plugins_dir(app);
-    let (installed, _) = plugins::install_from(&dir);
-    if installed.is_empty() {
+    let mut settings = load_settings(app);
+    if settings.plugin_trust_migrated {
         return;
     }
-    let kinds: std::collections::HashSet<String> =
-        store::with(app, |s| s.iter().map(|rec| rec.kind.clone()).collect());
-    let mut settings = load_settings(app);
+    let dir = plugins_dir(app);
+    let (installed, _) = plugins::install_from(&dir);
     let mut changed = false;
-    for plugin in installed {
-        let id = plugin.id.clone();
-        if settings.plugin_trust.contains_key(&id) || !kinds.contains(&id) {
-            continue;
-        }
-        if remember_approval(&mut settings, &dir.join(&id), &id) {
-            changed = true;
-            log_line(
-                app,
-                &format!("plugins: approved {id} by migration — it was already on the desktop"),
-            );
+    if !installed.is_empty() {
+        let kinds: std::collections::HashSet<String> =
+            store::with(app, |s| s.iter().map(|rec| rec.kind.clone()).collect());
+        for plugin in installed {
+            let id = plugin.id.clone();
+            if settings.plugin_trust.contains_key(&id) || !kinds.contains(&id) {
+                continue;
+            }
+            if remember_approval(&mut settings, &dir.join(&id), &id) {
+                changed = true;
+                log_line(
+                    app,
+                    &format!("plugins: approved {id} by migration — it was already on the desktop"),
+                );
+            }
         }
     }
-    if changed {
-        write_settings(app, &settings);
-    }
+    settings.plugin_trust_migrated = true;
+    write_settings(app, &settings);
+    let _ = changed;
 }
 
 /// Is this plugin's *current* code the code the user approved?
@@ -120,22 +113,15 @@ fn remember_approval(settings: &mut FloatSettings, dir: &std::path::Path, id: &s
     }
 }
 
-/// Approve an installed plugin, or take the approval back, and write it to settings.
-///
-/// The two answers are not symmetric: withdrawing forgets the fingerprint and always
-/// succeeds, while approving needs the folder to be readable — that is the whole of what
-/// an approval is, so an unreadable one is an error the user can see rather than a silent
-/// no-op that looks like it worked.
-fn set_approval(app: &AppHandle, id: &str, trusted: bool) -> Result<(), String> {
+fn set_approval(app: &AppHandle, id: &str, fingerprint: Option<&str>) -> Result<(), String> {
     let mut settings = load_settings(app);
-    if trusted {
-        if !remember_approval(&mut settings, &plugins_dir(app).join(id), id) {
-            return Err(format!(
-                "{id}'s folder could not be read, so it was not approved"
-            ));
+    match fingerprint {
+        Some(fp) => {
+            settings.plugin_trust.insert(id.to_string(), fp.to_string());
         }
-    } else {
-        settings.plugin_trust.remove(id);
+        None => {
+            settings.plugin_trust.remove(id);
+        }
     }
     write_settings(app, &settings);
     Ok(())
@@ -168,9 +154,9 @@ pub(crate) async fn floaty_plugin_trust(
     if !dir.is_dir() {
         return Err(format!("{id} is not installed"));
     }
-    if trusted {
-        // Approval is the dialog's yes. What is shown is read here, and what is approved is
-        // the folder exactly as it was shown.
+    let approved_fp = if trusted {
+        // Approval is the dialog's yes. What is shown is read here, and that exact
+        // verified fingerprint is stored after the user accepts.
         let seen = plugin_install::folder_fingerprint(&dir)?;
         let manifest = plugins::read_plugin(&dir)?;
         let text = approval_text(&manifest);
@@ -182,8 +168,11 @@ pub(crate) async fn floaty_plugin_trust(
                 "{id} changed while you were deciding; nothing was approved"
             ));
         }
-    }
-    set_approval(&app, &id, trusted)?;
+        Some(seen)
+    } else {
+        None
+    };
+    set_approval(&app, &id, approved_fp.as_deref())?;
     log_line(
         &app,
         &format!(
@@ -208,15 +197,6 @@ pub(crate) fn plugins_dir(app: &AppHandle) -> std::path::PathBuf {
     store::app_data_dir(app).join(plugins::PLUGINS_DIR_NAME)
 }
 
-/// The plugins folder (created if missing) so the settings window can offer
-/// "install by dropping a folder in here".
-#[tauri::command]
-pub(crate) fn floaty_plugins_dir(app: AppHandle) -> Result<String, String> {
-    let dir = plugins_dir(&app);
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    Ok(dir.to_string_lossy().to_string())
-}
-
 /// Show that folder in File Explorer.
 #[tauri::command]
 pub(crate) fn floaty_open_plugins_dir(app: AppHandle) -> Result<(), String> {
@@ -225,19 +205,37 @@ pub(crate) fn floaty_open_plugins_dir(app: AppHandle) -> Result<(), String> {
     shell_ops::reveal(&dir.to_string_lossy())
 }
 
-/// Make both windows pick up plugin changes without a restart.
-///
-/// The overlay and settings each cache the manifest *and* the modules they have
-/// imported, so a new plugin is only real once both reload — which is why every
-/// path that changes the plugins folder ends here.
+/// Make every open window pick up plugin changes without a restart.
 pub(crate) fn reload_plugin_windows(app: &AppHandle) {
-    for label in ["desktop-overlay", "settings"] {
-        if let Some(w) = app.get_webview_window(label) {
+    let info = plugin_listing(app);
+    let enabled_trusted: std::collections::HashSet<String> = info
+        .iter()
+        .filter(|p| p.enabled && p.trusted)
+        .map(|p| p.id.clone())
+        .collect();
+    let widget_kinds: std::collections::HashMap<String, String> = store::with(app, |s| {
+        s.iter().map(|r| (r.id.clone(), r.kind.clone())).collect()
+    });
+    for (label, w) in app.webview_windows() {
+        if label == "settings"
+            || label == "top-overlay"
+            || label == "desktop-overlay"
+            || label.starts_with("desktop-overlay-")
+        {
             let _ = w.eval("location.reload()");
+        } else if let Some(wid) = label.strip_prefix("widget-") {
+            let keep = widget_kinds
+                .get(wid)
+                .map(|k| enabled_trusted.contains(k))
+                .unwrap_or(false);
+            if keep {
+                let _ = w.eval("location.reload()");
+            } else {
+                let _ = w.close();
+            }
         }
     }
-    app.emit("floaty-plugins-changed", &plugin_listing(app))
-        .ok();
+    app.emit("floaty-plugins-changed", &info).ok();
 }
 
 /// One native dialog at a time: a question waits until the one before it is answered.
@@ -263,15 +261,35 @@ async fn native_confirm(app: &AppHandle, title: &str, text: String, yes: &str, n
     .unwrap_or(false)
 }
 
-/// What a plugin may reach, in words a person can check before approving it. Built from the
-/// manifest here, so the page cannot give a different account of it.
+fn sanitize_dialog_field(raw: &str, max_chars: usize) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() <= max_chars {
+        collapsed
+    } else {
+        let mut out: String = collapsed
+            .chars()
+            .take(max_chars.saturating_sub(1))
+            .collect();
+        out.push('…');
+        out
+    }
+}
+
+/// What a plugin's declared `sources` mean for Floaty's Rust fetch proxy.
 fn network_text(sources: &[String]) -> String {
     if sources.is_empty() {
-        return "It declares no sources, so it cannot contact any address.".into();
+        return "Declared proxy sources: none (Floaty's source proxy will not fetch any external URL for it).".into();
     }
-    let lines: Vec<String> = sources.iter().map(|s| format!("  {s}")).collect();
+    let lines: Vec<String> = sources
+        .iter()
+        .map(|s| format!("  {}", sanitize_dialog_field(s, 140)))
+        .collect();
     format!(
-        "Sources it will fetch. These are the only addresses it can contact:\n{}\nIt cannot send anything to any other address.",
+        "Declared proxy sources Floaty's backend may fetch for this plugin:\n{}",
         lines.join("\n")
     )
 }
@@ -283,34 +301,33 @@ fn approval_text(plugin: &plugins::InstalledPlugin) -> String {
         .iter()
         .map(plugins::describe_source)
         .collect();
-    let mut parts = vec![format!(
-        "{} v{} ({})",
-        plugin.name, plugin.version, plugin.id
-    )];
+    let name = sanitize_dialog_field(&plugin.name, 80);
+    let version = sanitize_dialog_field(&plugin.version, 32);
+    let mut parts = vec![format!("{name} v{version} ({})", plugin.id)];
     if !plugin.author.is_empty() {
-        parts.push(format!("by {}", plugin.author));
+        parts.push(format!("by {}", sanitize_dialog_field(&plugin.author, 80)));
     }
     parts.push(network_text(&sources));
     parts.push(
-        "Its code runs inside floaty's windows, so it can see and change floaties on your desktop."
+        "WARNING: This plugin executes inside Floaty's webview with full access to Floaty's \
+         desktop actions and web capabilities — only approve plugins from authors you trust."
             .into(),
     );
-    parts.push("The approval is tied to these files: replacing them later asks again.".into());
+    parts.push("Approval is tied to these exact files: replacing them later asks again.".into());
     parts.join("\n\n")
 }
 
 /// The install dialog: what the archive is, how it compares with the copy installed, and what
 /// it may reach.
 fn install_text(preview: &plugin_install::ArchiveReport) -> String {
-    let mut parts = vec![format!(
-        "{} v{} ({})",
-        preview.name, preview.version, preview.id
-    )];
+    let name = sanitize_dialog_field(&preview.name, 80);
+    let version = sanitize_dialog_field(&preview.version, 32);
+    let mut parts = vec![format!("{name} v{version} ({})", preview.id)];
     if !preview.author.is_empty() {
-        parts.push(format!("by {}", preview.author));
+        parts.push(format!("by {}", sanitize_dialog_field(&preview.author, 80)));
     }
     if !preview.description.is_empty() {
-        parts.push(preview.description.clone());
+        parts.push(sanitize_dialog_field(&preview.description, 240));
     }
     parts.push(format!(
         "{} file(s), {} KB, plugin api v{}",
@@ -319,7 +336,11 @@ fn install_text(preview: &plugin_install::ArchiveReport) -> String {
         preview.api_version
     ));
     parts.push(match &preview.installed_version {
-        Some(old) => format!("replaces the installed v{old} — {}", preview.relation),
+        Some(old) => format!(
+            "replaces the installed v{} — {}",
+            sanitize_dialog_field(old, 32),
+            preview.relation
+        ),
         None => "not installed yet".to_string(),
     });
     if preview.relation == "downgrade" {
@@ -327,30 +348,14 @@ fn install_text(preview: &plugin_install::ArchiveReport) -> String {
     }
     parts.push(network_text(&preview.sources));
     parts.push(
-        "Installing approves this plugin's code for your desktop. The approval is tied to these \
-         files: replacing them later asks again."
+        "WARNING: Installing approves this plugin to run inside Floaty's webview with Floaty's \
+         desktop privileges — only install plugins from authors you trust. Approval is tied to \
+         these exact files."
             .into(),
     );
     parts.join("\n\n")
 }
 
-/// The digest of what is on disk at `path`: an archive file, or a folder. The install dialog
-/// shows what was read, so the install must find the same bytes.
-fn file_digest(path: &std::path::Path) -> Result<String, String> {
-    if path.is_dir() {
-        return plugin_install::folder_fingerprint(path);
-    }
-    let bytes =
-        std::fs::read(path).map_err(|e| format!("{} could not be read: {e}", path.display()))?;
-    Ok(plugin_install::sha256_hex(&bytes))
-}
-
-/// Install a plugin from a `.zip` (or from a folder the user picked).
-///
-/// The archive is unpacked and validated in a scratch folder before anything
-/// reaches the plugins folder, so the two failures worth distinguishing — "that
-/// zip is not a plugin" and "that plugin is already installed" — both arrive as
-/// a message in settings instead of a folder name every later launch rejects.
 #[tauri::command]
 pub(crate) async fn floaty_install_plugin(
     path: String,
@@ -358,17 +363,15 @@ pub(crate) async fn floaty_install_plugin(
 ) -> Result<plugin_install::PluginInstall, String> {
     let archive = std::path::PathBuf::from(&path);
     let dir = plugins_dir(&app);
-    // What is offered is read by the code that would install it, and the install goes ahead
-    // only if the person says yes to that reading of that same file.
-    let preview = {
+    // Stage and validate once, show that exact staged plugin in the dialog, and commit
+    // that staged folder + fingerprint directly so nothing can change in between.
+    let staged = {
         let (archive, dir) = (archive.clone(), dir.clone());
-        tauri::async_runtime::spawn_blocking(move || {
-            plugin_install::inspect_archive(&archive, &dir)
-        })
-        .await
-        .map_err(|e| e.to_string())??
+        tauri::async_runtime::spawn_blocking(move || plugin_install::stage_archive(&archive, &dir))
+            .await
+            .map_err(|e| e.to_string())??
     };
-    let seen = file_digest(&archive)?;
+    let preview = staged.report.clone();
     let replaces = preview.installed_version.is_some();
     let go = native_confirm(
         &app,
@@ -381,47 +384,24 @@ pub(crate) async fn floaty_install_plugin(
     if !go {
         return Err(format!("{} was not installed", preview.id));
     }
-    if file_digest(&archive)? != seen {
-        return Err("the archive changed while you were deciding; nothing was installed".into());
-    }
-    // Unpacking runs PowerShell and copies files: off the main thread, like
-    // every other command that touches the disk for a second.
-    let report = tauri::async_runtime::spawn_blocking(move || {
-        plugin_install::install_archive(&archive, &dir, replaces)
+    let (report, fingerprint) = tauri::async_runtime::spawn_blocking(move || {
+        plugin_install::commit_staged(staged, replaces)
     })
     .await
     .map_err(|e| e.to_string())??;
 
-    // Installing from an archive *is* the approval: the dialog showed the user what
-    // is in it, who wrote it, what it replaces and which version of the plugin
-    // contract it wants. A folder that appears in the plugins directory by some
-    // other route is unapproved and stays that way until it is approved in the
-    // Plugins tab.
+    plugin_source::invalidate(&report.id);
     {
         let mut settings = load_settings(&app);
-        let recorded = remember_approval(
-            &mut settings,
-            &plugins_dir(&app).join(&report.id),
-            &report.id,
+        settings.plugin_trust.insert(report.id.clone(), fingerprint);
+        write_settings(&app, &settings);
+        log_line(
+            &app,
+            &format!(
+                "plugins: approved {} v{} after the install report",
+                report.id, report.version
+            ),
         );
-        if recorded {
-            write_settings(&app, &settings);
-            log_line(
-                &app,
-                &format!(
-                    "plugins: approved {} v{} after the install report",
-                    report.id, report.version
-                ),
-            );
-        } else {
-            log_line(
-                &app,
-                &format!(
-                    "plugins: {} v{} could not be read back after the install; it stays unapproved",
-                    report.id, report.version
-                ),
-            );
-        }
     }
 
     let (installed, rejected) = plugins::install_from(&plugins_dir(&app));
@@ -518,6 +498,16 @@ pub(crate) async fn floaty_uninstall_plugin(
     for widget_id in &widgets {
         hide_widget(&app, widget_id);
     }
+    plugin_source::invalidate(&id);
+    {
+        let mut settings = load_settings(&app);
+        let removed_trust = settings.plugin_trust.remove(&id).is_some();
+        let old_len = settings.disabled.len();
+        settings.disabled.retain(|d| d != &id);
+        if removed_trust || settings.disabled.len() != old_len {
+            write_settings(&app, &settings);
+        }
+    }
 
     // Its kind is no longer in the manifest, so the records that used it are gone
     // too — and both windows have to be told.
@@ -547,6 +537,7 @@ pub(crate) async fn floaty_uninstall_plugin(
 /// a manifest. Returns the rejections so the settings window can show them.
 #[tauri::command]
 pub(crate) fn floaty_rescan_plugins(app: AppHandle) -> Result<Vec<String>, String> {
+    plugin_source::invalidate_all();
     let (installed, rejected) = plugins::install_from(&plugins_dir(&app));
     log_line(
         &app,

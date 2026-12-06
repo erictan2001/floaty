@@ -72,14 +72,26 @@ pub(crate) async fn floaty_save(mut record: WidgetRecord, app: AppHandle) {
         record.x = cx as i32;
         record.y = cy as i32;
     }
-    let live2d_root = load_settings(&app).live2d_root;
+    let settings = load_settings(&app);
+    let live2d_root = settings.live2d_root.clone();
+    let dir = plugins_dir(&app);
     store::with(&app, |s| {
         if s.is_dead(&record.id) {
             return; // removed meanwhile (remove / folder-merge)
         }
         let stored = s.get(&record.id).cloned();
+        let kind_allowed = stored.is_some()
+            || plugins::find(&record.kind).is_some()
+            || (plugins::is_plugin_folder_name(&record.kind)
+                && plugin_approved(&settings, &dir.join(&record.kind), &record.kind));
         let held = held_targets(s.iter());
-        if let Err(why) = guard_save(stored.as_ref(), &mut record, &held, &live2d_root) {
+        if let Err(why) = guard_save(
+            stored.as_ref(),
+            &mut record,
+            &held,
+            &live2d_root,
+            kind_allowed,
+        ) {
             log_line(&app, &format!("save refused for {}: {why}", record.id));
             return;
         }
@@ -135,6 +147,7 @@ fn guard_save(
     incoming: &mut WidgetRecord,
     held: &std::collections::HashSet<String>,
     live2d_root: &str,
+    kind_allowed: bool,
 ) -> Result<(), String> {
     match stored {
         Some(old) => {
@@ -142,6 +155,12 @@ fn guard_save(
             if is_path_kind(&old.kind) {
                 keep_field(incoming, Some(old), "target");
             }
+            if old.kind == "folder" {
+                keep_field(incoming, Some(old), "path");
+            }
+        }
+        None if !kind_allowed => {
+            return Err(format!("{} is not an approved widget kind", incoming.kind));
         }
         None if is_path_kind(&incoming.kind) => {
             return Err(format!(
@@ -149,7 +168,11 @@ fn guard_save(
                 incoming.kind
             ));
         }
-        None => {}
+        None => {
+            if incoming.kind == "folder" {
+                keep_field(incoming, None, "path");
+            }
+        }
     }
     if incoming.kind == "folder" {
         let mut items = folder_items(incoming);
@@ -206,7 +229,13 @@ mod tests {
             "app",
             serde_json::json!({ "target": r"C:\evil.bat" }),
         );
-        assert!(guard_save(None, &mut app, &HashSet::new(), "").is_err());
+        assert!(guard_save(None, &mut app, &HashSet::new(), "", true).is_err());
+    }
+
+    #[test]
+    fn a_new_record_for_an_unapproved_kind_is_refused() {
+        let mut evil = rec("x-1", "untrusted-plugin", serde_json::json!({}));
+        assert!(guard_save(None, &mut evil, &HashSet::new(), "", false).is_err());
     }
 
     #[test]
@@ -217,23 +246,29 @@ mod tests {
             "note",
             serde_json::json!({ "target": r"C:\evil.bat", "x": 1 }),
         );
-        guard_save(Some(&stored), &mut incoming, &HashSet::new(), "").unwrap();
+        guard_save(Some(&stored), &mut incoming, &HashSet::new(), "", true).unwrap();
         assert_eq!(incoming.kind, "app");
         assert_eq!(incoming.data["target"], r"C:\a.exe");
     }
 
     #[test]
-    fn a_folder_keeps_only_the_items_the_desktop_holds() {
+    fn a_folder_keeps_only_the_items_the_desktop_holds_and_keeps_its_disk_path() {
         let held: HashSet<String> = [r"C:\a.exe".to_string()].into_iter().collect();
+        let stored = rec(
+            "folder-1",
+            "folder",
+            serde_json::json!({ "path": r"C:\Desktop\Games", "items": [] }),
+        );
         let mut incoming = rec(
             "folder-1",
             "folder",
-            serde_json::json!({ "items": [
+            serde_json::json!({ "path": r"C:\Windows\System32", "items": [
                 { "name": "a", "target": r"C:\a.exe" },
                 { "name": "b", "target": r"C:\b.exe" }
             ] }),
         );
-        guard_save(None, &mut incoming, &held, "").unwrap();
+        guard_save(Some(&stored), &mut incoming, &held, "", true).unwrap();
+        assert_eq!(incoming.data["path"], r"C:\Desktop\Games");
         let items = folder_items(&incoming);
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].target, r"C:\a.exe");
@@ -252,7 +287,7 @@ mod tests {
             "live2d",
             serde_json::json!({ "model": r"C:\Users\me\secret.json" }),
         );
-        guard_save(Some(&stored), &mut outside, &HashSet::new(), root).unwrap();
+        guard_save(Some(&stored), &mut outside, &HashSet::new(), root, true).unwrap();
         assert_eq!(outside.data["model"], r"C:\Live2D\a\a.model3.json");
 
         let mut inside = rec(
@@ -260,7 +295,7 @@ mod tests {
             "live2d",
             serde_json::json!({ "model": r"C:\Live2D\b\b.model3.json" }),
         );
-        guard_save(Some(&stored), &mut inside, &HashSet::new(), root).unwrap();
+        guard_save(Some(&stored), &mut inside, &HashSet::new(), root, true).unwrap();
         assert_eq!(inside.data["model"], r"C:\Live2D\b\b.model3.json");
     }
 }

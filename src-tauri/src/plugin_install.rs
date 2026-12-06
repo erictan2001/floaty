@@ -18,7 +18,101 @@
 
 use crate::plugins::read_plugin;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{LazyLock, Mutex};
+use std::time::UNIX_EPOCH;
+
+type FileStamp = (String, u64, i128);
+type FingerprintEntry = (Vec<FileStamp>, String);
+static FP_CACHE: LazyLock<Mutex<HashMap<PathBuf, FingerprintEntry>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+static SCRATCH_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// A fingerprint of everything in a plugin folder: the sorted relative paths and
+/// their length-framed bytes, hashed with SHA-256 and returned as `sha256:<64 lowercase hex>`.
+///
+/// SHA-256 rather than the 64-bit FNV-1a the icon store uses: a plugin approval is
+/// a trust decision, and a 64-bit hash can be collided by someone who controls the
+/// folder's contents. Length-prefixing `rel` and `file_len` prevents boundary collisions
+/// between filenames and contents, and streaming 64 KiB chunks avoids buffering an entire
+/// plugin folder in RAM.
+pub fn folder_fingerprint(dir: &Path) -> Result<String, String> {
+    let mut paths = Vec::new();
+    collect_files(dir, &mut paths)?;
+    paths.sort();
+
+    let mut stamps: Vec<FileStamp> = Vec::with_capacity(paths.len());
+    for rel in &paths {
+        let meta = std::fs::symlink_metadata(dir.join(rel))
+            .map_err(|e| format!("{rel} could not be read: {e}"))?;
+        if meta.file_type().is_symlink() {
+            return Err(format!("{rel} is a link; plugins are files"));
+        }
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos() as i128)
+            .unwrap_or(0);
+        stamps.push((rel.clone(), meta.len(), mtime));
+    }
+
+    if let Some((cached_stamps, cached_fp)) =
+        FP_CACHE.lock().unwrap_or_else(|e| e.into_inner()).get(dir)
+    {
+        if *cached_stamps == stamps {
+            return Ok(cached_fp.clone());
+        }
+    }
+
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    for (rel, expected_len, _) in &stamps {
+        let mut file = std::fs::File::open(dir.join(rel))
+            .map_err(|e| format!("{rel} could not be read: {e}"))?;
+        hasher.update((rel.len() as u64).to_le_bytes());
+        hasher.update(rel.as_bytes());
+        hasher.update(expected_len.to_le_bytes());
+        let mut read_len = 0u64;
+        loop {
+            let n = file
+                .read(&mut buf)
+                .map_err(|e| format!("{rel} could not be read: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            read_len += n as u64;
+            hasher.update(&buf[..n]);
+        }
+        if read_len != *expected_len {
+            return Err(format!("{rel} changed while fingerprinting"));
+        }
+    }
+    let hex: String = hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let fp = format!("sha256:{hex}");
+    FP_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(dir.to_path_buf(), (stamps, fp.clone()));
+    Ok(fp)
+}
+
+/// Lowercase hex SHA-256 of `bytes` (64 characters).
+#[cfg(test)]
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
 
 /// What an install did, so settings can say it rather than guess.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -32,43 +126,7 @@ pub struct PluginInstall {
     pub replaced: bool,
 }
 
-/// A fingerprint of everything in a plugin folder: the sorted relative paths and
-/// their bytes, hashed with SHA-256 and returned as `sha256:<64 lowercase hex>`.
-///
-/// SHA-256 rather than the 64-bit FNV-1a the icon store uses: a plugin approval is
-/// a trust decision, and a 64-bit hash can be collided by someone who controls the
-/// folder's contents. The `sha256:` prefix means entries written in the old FNV
-/// format can never match, so earlier approvals are asked for again.
-///
-/// **This is a change detector, not a signature.** Anything that can write the
-/// folder can also rewrite the settings entry that trusts it, so it cannot stop a
-/// determined attacker — what it does stop is *silent* change: a plugin approved at
-/// v1 is re-asked after its files are replaced, so an update cannot inherit an
-/// approval the user gave to different code.
-pub fn folder_fingerprint(dir: &Path) -> Result<String, String> {
-    let mut paths = Vec::new();
-    collect_files(dir, &mut paths)?;
-    paths.sort();
-    let mut stream: Vec<u8> = Vec::new();
-    for rel in &paths {
-        let bytes =
-            std::fs::read(dir.join(rel)).map_err(|e| format!("{rel} could not be read: {e}"))?;
-        stream.extend_from_slice(rel.as_bytes());
-        stream.push(0);
-        stream.extend_from_slice(&bytes);
-        stream.push(0xff);
-    }
-    Ok(format!("sha256:{}", sha256_hex(&stream)))
-}
-
-/// Lowercase hex SHA-256 of `bytes` (64 characters).
-pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
-    use sha2::{Digest, Sha256};
-    Sha256::digest(bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
-}
+// Files written by plugin tree operations.
 
 /// Relative paths of every file under `dir`, one level or many.
 fn collect_files(dir: &Path, into: &mut Vec<String>) -> Result<(), String> {
@@ -139,66 +197,112 @@ pub struct PluginUninstall {
 const MAX_FILES: usize = 4000;
 const MAX_BYTES: u64 = 128 * 1024 * 1024;
 
-/// Install the plugin in `archive` into `plugins_dir`.
-///
-/// `archive` is a `.zip` or a folder. `replace` decides what happens when a
-/// plugin with the same id is already installed: without it that is a refusal,
-/// because overwriting someone's installed plugin (and its saved arrangements)
-/// is not a thing to do by accident.
-pub fn install_archive(
-    archive: &Path,
-    plugins_dir: &Path,
-    replace: bool,
-) -> Result<PluginInstall, String> {
+/// A staged plugin archive ready to be inspected and then atomically committed.
+/// Drops its temporary scratch directory automatically if never committed.
+pub struct StagedArchive {
+    pub report: ArchiveReport,
+    pub fingerprint: String,
+    scratch: PathBuf,
+    staged_dir: PathBuf,
+    plugins_dir: PathBuf,
+    files: usize,
+    committed: bool,
+}
+
+impl Drop for StagedArchive {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = std::fs::remove_dir_all(&self.scratch);
+        }
+    }
+}
+
+/// Unpack and validate `archive` once into an isolated scratch folder, computing
+/// its fingerprint from the exact staged tree that `commit_staged` will move into place.
+pub fn stage_archive(archive: &Path, plugins_dir: &Path) -> Result<StagedArchive, String> {
     if !archive.exists() {
         return Err(format!("{} does not exist", archive.display()));
     }
-
     let scratch = scratch_dir()?;
-    // Whatever happens next, the scratch copy goes: the plugin is either
-    // installed or reported, and neither needs a second copy on disk.
-    let result = install_into(archive, plugins_dir, replace, &scratch);
-    let _ = std::fs::remove_dir_all(&scratch);
-    result
+    let res = (|| -> Result<StagedArchive, String> {
+        let found = unpack(archive, &scratch)?;
+        let plugin = read_plugin(&found)?;
+        let staged_dir = scratch.join(format!("{}.ready", plugin.id));
+        let (files, size_bytes) = copy_dir_measured(&found, &staged_dir)?;
+        let fingerprint = folder_fingerprint(&staged_dir)?;
+        let installed = plugins_dir.join(&plugin.id);
+        let installed_version = if installed.is_dir() {
+            read_plugin(&installed).ok().map(|p| p.version)
+        } else {
+            None
+        };
+        let report = ArchiveReport {
+            relation: crate::plugins::version_relation(
+                installed_version.as_deref(),
+                &plugin.version,
+            )
+            .to_string(),
+            installed_version,
+            sources: plugin
+                .sources
+                .iter()
+                .map(crate::plugins::describe_source)
+                .collect(),
+            id: plugin.id,
+            name: plugin.name,
+            version: plugin.version,
+            author: plugin.author,
+            description: plugin.description,
+            api_version: plugin.api_version,
+            add_label: plugin.add_label,
+            files,
+            size_bytes,
+        };
+        Ok(StagedArchive {
+            report,
+            fingerprint,
+            scratch: scratch.clone(),
+            staged_dir,
+            plugins_dir: plugins_dir.to_path_buf(),
+            files,
+            committed: false,
+        })
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+    res
 }
 
-fn install_into(
-    archive: &Path,
-    plugins_dir: &Path,
+/// Move a previously staged and verified plugin into `plugins_dir`, returning
+/// the install report and the exact fingerprint of the approved files.
+pub fn commit_staged(
+    mut staged: StagedArchive,
     replace: bool,
-    scratch: &Path,
-) -> Result<PluginInstall, String> {
-    std::fs::create_dir_all(scratch).map_err(|e| format!("no scratch folder: {e}"))?;
-
-    // 1 and 2. Get the folder inside the archive — a zip wraps the plugin folder,
-    // so one level down is the common shape — and validate it *before* it is
-    // installed.
-    let found = unpack(archive, scratch)?;
-    let plugin = read_plugin(&found)?;
-
-    // 3. Stage a copy, then move it into place.
-    let staged = scratch.join(format!("{}.ready", plugin.id));
-    let files = copy_dir(&found, &staged)?;
-
-    let dest = plugins_dir.join(&plugin.id);
-    std::fs::create_dir_all(plugins_dir)
+) -> Result<(PluginInstall, String), String> {
+    let id = staged.report.id.clone();
+    let dest = staged.plugins_dir.join(&id);
+    std::fs::create_dir_all(&staged.plugins_dir)
         .map_err(|e| format!("cannot use the plugins folder: {e}"))?;
-    let backup = scratch.join(format!("{}.old", plugin.id));
+    let backup = staged.scratch.join(format!("{id}.old"));
     let had_previous = dest.exists();
     if had_previous {
         if !replace {
             return Err(format!(
                 "{} is already installed{} — the archive holds v{}; install it again to replace that copy",
-                plugin.id,
-                installed_version(&plugins_dir.join(&plugin.id)),
-                if plugin.version.is_empty() { "?" } else { &plugin.version }
+                id,
+                installed_version(&dest),
+                if staged.report.version.is_empty() {
+                    "?"
+                } else {
+                    &staged.report.version
+                }
             ));
         }
         move_dir(&dest, &backup)?;
     }
 
-    if let Err(err) = move_dir(&staged, &dest) {
-        // Put back what was there: a failed replace must not cost the plugin.
+    if let Err(err) = move_dir(&staged.staged_dir, &dest) {
         if had_previous {
             let _ = std::fs::remove_dir_all(&dest);
             let _ = move_dir(&backup, &dest);
@@ -208,14 +312,33 @@ fn install_into(
     if had_previous {
         let _ = std::fs::remove_dir_all(&backup);
     }
-
-    Ok(PluginInstall {
-        id: plugin.id,
-        name: plugin.name,
-        version: plugin.version,
-        files,
+    FP_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&dest);
+    let report = PluginInstall {
+        id,
+        name: staged.report.name.clone(),
+        version: staged.report.version.clone(),
+        files: staged.files,
         replaced: had_previous,
-    })
+    };
+    let fp = staged.fingerprint.clone();
+    staged.committed = true;
+    let _ = std::fs::remove_dir_all(&staged.scratch);
+    Ok((report, fp))
+}
+
+/// Install the plugin in `archive` into `plugins_dir`.
+#[cfg(test)]
+pub fn install_archive(
+    archive: &Path,
+    plugins_dir: &Path,
+    replace: bool,
+) -> Result<PluginInstall, String> {
+    let staged = stage_archive(archive, plugins_dir)?;
+    let (report, _) = commit_staged(staged, replace)?;
+    Ok(report)
 }
 
 /// The version of the copy already on disk, for the "already installed" message.
@@ -232,51 +355,10 @@ fn installed_version(dir: &Path) -> String {
 /// Same unpacking and validation as an install, into the same scratch folder, and
 /// then it is thrown away — so "is this the plugin I think it is?" is answered by
 /// the code that would install it rather than by a second, weaker parser.
+#[cfg(test)]
 pub fn inspect_archive(archive: &Path, plugins_dir: &Path) -> Result<ArchiveReport, String> {
-    if !archive.exists() {
-        return Err(format!("{} does not exist", archive.display()));
-    }
-    let scratch = scratch_dir()?;
-    let result = inspect_into(archive, plugins_dir, &scratch);
-    let _ = std::fs::remove_dir_all(&scratch);
-    result
-}
-
-fn inspect_into(
-    archive: &Path,
-    plugins_dir: &Path,
-    scratch: &Path,
-) -> Result<ArchiveReport, String> {
-    std::fs::create_dir_all(scratch).map_err(|e| format!("no scratch folder: {e}"))?;
-    let dir = unpack(archive, scratch)?;
-    let plugin = read_plugin(&dir)?;
-    let (files, size_bytes) = tree_size(&dir)?;
-
-    let installed = plugins_dir.join(&plugin.id);
-    let installed_version = if installed.is_dir() {
-        read_plugin(&installed).ok().map(|p| p.version)
-    } else {
-        None
-    };
-    Ok(ArchiveReport {
-        relation: crate::plugins::version_relation(installed_version.as_deref(), &plugin.version)
-            .to_string(),
-        installed_version,
-        sources: plugin
-            .sources
-            .iter()
-            .map(crate::plugins::describe_source)
-            .collect(),
-        id: plugin.id,
-        name: plugin.name,
-        version: plugin.version,
-        author: plugin.author,
-        description: plugin.description,
-        api_version: plugin.api_version,
-        add_label: plugin.add_label,
-        files,
-        size_bytes,
-    })
+    let staged = stage_archive(archive, plugins_dir)?;
+    Ok(staged.report.clone())
 }
 
 /// Take a plugin off the desktop: its folder goes to the Recycle Bin.
@@ -341,82 +423,12 @@ fn unpack(archive: &Path, scratch: &Path) -> Result<PathBuf, String> {
     let source = if archive.is_dir() {
         archive.to_path_buf()
     } else {
-        check_zip_budget(archive)?;
         let unpacked = scratch.join("unpacked");
         std::fs::create_dir_all(&unpacked).map_err(|e| e.to_string())?;
         extract_zip(archive, &unpacked)?;
         unpacked
     };
     find_plugin_dir(&source)
-}
-
-/// A plugin is small; refuse an archive that decompresses past the budget
-/// *before* Expand-Archive writes it. The cap in `copy_dir` runs after the disk
-/// has already been filled.
-fn check_zip_budget(zip: &Path) -> Result<(), String> {
-    let extension = zip
-        .extension()
-        .map(|e| e.to_string_lossy().to_ascii_lowercase())
-        .unwrap_or_default();
-    if extension != "zip" {
-        return Ok(()); // extract_zip gives the "not a .zip" message
-    }
-
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const NO_WINDOW: u32 = 0x08000000;
-        let script = "$ErrorActionPreference = 'Stop'\n\
-                      Add-Type -AssemblyName System.IO.Compression.FileSystem\n\
-                      $z = [IO.Compression.ZipFile]::OpenRead($env:FLOATY_ZIP)\n\
-                      try {\n\
-                        $count = $z.Entries.Count\n\
-                        $sum = ($z.Entries | Measure-Object Length -Sum).Sum\n\
-                        if ($null -eq $sum) { $sum = 0 }\n\
-                        Write-Output \"$count $sum\"\n\
-                      } finally { $z.Dispose() }\n";
-        let output = std::process::Command::new("powershell.exe")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-Command",
-                script,
-            ])
-            .env("FLOATY_ZIP", zip)
-            .creation_flags(NO_WINDOW)
-            .output()
-            .map_err(|e| format!("could not inspect the archive: {e}"))?;
-        if !output.status.success() {
-            return Err(format!(
-                "the archive could not be inspected: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            ));
-        }
-        let text = String::from_utf8_lossy(&output.stdout);
-        let mut parts = text.split_whitespace();
-        let files: usize = parts
-            .next()
-            .and_then(|n| n.parse().ok())
-            .ok_or("the archive reported no file count")?;
-        let bytes: u64 = parts
-            .next()
-            .and_then(|n| n.parse().ok())
-            .ok_or("the archive reported no size")?;
-        if files > MAX_FILES || bytes > MAX_BYTES {
-            return Err(format!(
-                "the archive holds {files} files / {bytes} bytes; the limit is {MAX_FILES} / {MAX_BYTES}"
-            ));
-        }
-        Ok(())
-    }
-
-    #[cfg(not(windows))]
-    {
-        let _ = zip;
-        Err("installing a plugin from an archive is Windows-only for now".to_string())
-    }
 }
 
 /// The folder inside an unpacked archive that holds `plugin.json`: the root
@@ -447,79 +459,95 @@ fn find_plugin_dir(root: &Path) -> Result<PathBuf, String> {
     }
 }
 
-/// Unpack a zip with Windows' own extractor.
-///
-/// The paths travel in environment variables rather than in the command line:
-/// PowerShell 5.1 mangles non-ASCII arguments, and a plugin path with an accent
-/// or a CJK folder name in it is not a reason to fail.
-fn extract_zip(zip: &Path, into: &Path) -> Result<(), String> {
-    let extension = zip
+/// Unpack a zip with pure-Rust `zip::ZipArchive`, validating entry names,
+/// rejecting symlinks, and enforcing cumulative file-count and byte budgets while streaming
+/// so a zip bomb aborts before exhausting disk space.
+fn extract_zip(zip_path: &Path, into: &Path) -> Result<(), String> {
+    let extension = zip_path
         .extension()
         .map(|e| e.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
     if extension != "zip" {
         return Err(format!(
             "{} is not a .zip (a plugin archive is a zip of the plugin folder)",
-            zip.display()
+            zip_path.display()
         ));
     }
 
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const NO_WINDOW: u32 = 0x08000000;
-        let script = "$ErrorActionPreference = 'Stop'\n\
-                      Expand-Archive -LiteralPath $env:FLOATY_ZIP -DestinationPath $env:FLOATY_DEST -Force\n";
-        let output = std::process::Command::new("powershell.exe")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-Command",
-                script,
-            ])
-            .env("FLOATY_ZIP", zip)
-            .env("FLOATY_DEST", into)
-            .creation_flags(NO_WINDOW)
-            .output()
-            .map_err(|e| format!("could not run the extractor: {e}"))?;
-        if !output.status.success() {
-            let err = String::from_utf8_lossy(&output.stderr);
-            let err = err.trim();
-            return Err(format!(
-                "the archive could not be unpacked: {}",
-                if err.is_empty() {
-                    "unknown reason"
-                } else {
-                    err
-                }
-            ));
-        }
-        refuse_traversal(into)?;
-        Ok(())
-    }
+    let file = std::fs::File::open(zip_path).map_err(|e| format!("could not open archive: {e}"))?;
+    let mut archive = zip::ZipArchive::new(file)
+        .map_err(|e| format!("the archive could not be unpacked: {e}"))?;
+    let canon_into = std::fs::canonicalize(into).map_err(|e| e.to_string())?;
+    let mut total_files = 0usize;
+    let mut total_bytes = 0u64;
 
-    #[cfg(not(windows))]
-    {
-        let _ = (zip, into);
-        Err("installing a plugin from an archive is Windows-only for now".to_string())
-    }
-}
-
-/// Belt and braces after an extraction: nothing may sit outside the scratch
-/// folder, whatever the archive claimed (`Expand-Archive` already refuses `..`
-/// entries, and this is the cheap second check that keeps that true if the
-/// extractor is ever swapped).
-fn refuse_traversal(root: &Path) -> Result<(), String> {
-    for path in walk(root)? {
-        if path
-            .components()
-            .any(|c| matches!(c, std::path::Component::ParentDir))
+    for i in 0..archive.len() {
+        let entry = archive
+            .by_index(i)
+            .map_err(|e| format!("the archive could not be unpacked: {e}"))?;
+        if entry
+            .unix_mode()
+            .is_some_and(|mode| (mode & 0o170000) == 0o120000)
         {
             return Err(format!(
+                "the archive contains a symlink ({}), which plugins cannot ship",
+                entry.name()
+            ));
+        }
+        let rel = entry
+            .enclosed_name()
+            .ok_or_else(|| format!("the archive contains an unsafe path ({})", entry.name()))?;
+        if rel.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::Prefix(_)
+                    | std::path::Component::RootDir
+                    | std::path::Component::ParentDir
+            )
+        }) {
+            return Err(format!(
                 "the archive tried to write outside itself ({})",
-                path.display()
+                entry.name()
+            ));
+        }
+        let dest = into.join(&rel);
+        if entry.is_dir() {
+            std::fs::create_dir_all(&dest).map_err(|e| format!("{}: {e}", dest.display()))?;
+            let canon = std::fs::canonicalize(&dest).map_err(|e| e.to_string())?;
+            if !canon.starts_with(&canon_into) {
+                return Err(format!(
+                    "the archive tried to write outside itself ({})",
+                    entry.name()
+                ));
+            }
+            continue;
+        }
+
+        total_files += 1;
+        if total_files > MAX_FILES {
+            return Err(format!("the archive has more than {MAX_FILES} files"));
+        }
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+            let canon_parent = std::fs::canonicalize(parent).map_err(|e| e.to_string())?;
+            if !canon_parent.starts_with(&canon_into) {
+                return Err(format!(
+                    "the archive tried to write outside itself ({})",
+                    entry.name()
+                ));
+            }
+        }
+        let remaining = MAX_BYTES.saturating_sub(total_bytes);
+        let mut bounded = entry.take(remaining.saturating_add(1));
+        let mut out =
+            std::fs::File::create(&dest).map_err(|e| format!("{}: {e}", dest.display()))?;
+        let written = std::io::copy(&mut bounded, &mut out)
+            .map_err(|e| format!("unpacking {} failed: {e}", dest.display()))?;
+        total_bytes = total_bytes.saturating_add(written);
+        if total_bytes > MAX_BYTES {
+            return Err(format!(
+                "the archive exceeds the {} MiB size limit",
+                MAX_BYTES / (1024 * 1024)
             ));
         }
     }
@@ -534,10 +562,9 @@ fn walk(root: &Path) -> Result<Vec<PathBuf>, String> {
         let entries = std::fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         for entry in entries.filter_map(|e| e.ok()) {
             let path = entry.path();
-            let meta = entry
-                .metadata()
-                .map_err(|e| format!("{}: {e}", path.display()))?;
-            if meta.is_symlink() {
+            let meta =
+                std::fs::symlink_metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            if meta.file_type().is_symlink() {
                 return Err(format!(
                     "the archive contains a link ({}), which a plugin has no business shipping",
                     path.display()
@@ -552,36 +579,49 @@ fn walk(root: &Path) -> Result<Vec<PathBuf>, String> {
     Ok(out)
 }
 
-/// Copy a directory tree, and report how many files it wrote.
-fn copy_dir(src: &Path, dst: &Path) -> Result<usize, String> {
-    std::fs::create_dir_all(dst).map_err(|e| format!("{}: {e}", dst.display()))?;
+/// Copy a directory tree while tracking total files and bytes cumulatively across all subdirs.
+fn copy_dir_measured(src: &Path, dst: &Path) -> Result<(usize, u64), String> {
     let mut files = 0usize;
     let mut bytes = 0u64;
+    copy_dir_inner(src, dst, &mut files, &mut bytes)?;
+    Ok((files, bytes))
+}
+
+fn copy_dir(src: &Path, dst: &Path) -> Result<usize, String> {
+    Ok(copy_dir_measured(src, dst)?.0)
+}
+
+fn copy_dir_inner(
+    src: &Path,
+    dst: &Path,
+    files: &mut usize,
+    bytes: &mut u64,
+) -> Result<(), String> {
+    std::fs::create_dir_all(dst).map_err(|e| format!("{}: {e}", dst.display()))?;
     let entries = std::fs::read_dir(src).map_err(|e| format!("{}: {e}", src.display()))?;
     for entry in entries.filter_map(|e| e.ok()) {
         let from = entry.path();
         let to = dst.join(entry.file_name());
-        let meta = entry
-            .metadata()
-            .map_err(|e| format!("{}: {e}", from.display()))?;
-        if meta.is_symlink() {
+        let meta =
+            std::fs::symlink_metadata(&from).map_err(|e| format!("{}: {e}", from.display()))?;
+        if meta.file_type().is_symlink() {
             return Err(format!("{} is a link; plugins are files", from.display()));
         }
         if meta.is_dir() {
-            files += copy_dir(&from, &to)?;
+            copy_dir_inner(&from, &to, files, bytes)?;
         } else {
-            bytes += meta.len();
-            if bytes > MAX_BYTES {
+            *bytes = bytes.saturating_add(meta.len());
+            if *bytes > MAX_BYTES {
                 return Err("this plugin is larger than a plugin should be".to_string());
             }
             std::fs::copy(&from, &to).map_err(|e| format!("{}: {e}", to.display()))?;
-            files += 1;
-            if files > MAX_FILES {
+            *files += 1;
+            if *files > MAX_FILES {
                 return Err("this plugin has more files than a plugin should have".to_string());
             }
         }
     }
-    Ok(files)
+    Ok(())
 }
 
 /// Move a directory: a rename where that works, a copy and a delete where the
@@ -596,12 +636,13 @@ fn move_dir(src: &Path, dst: &Path) -> Result<(), String> {
 
 /// A private scratch folder for one install.
 fn scratch_dir() -> Result<PathBuf, String> {
+    let seq = SCRATCH_SEQ.fetch_add(1, Ordering::Relaxed);
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let dir = std::env::temp_dir().join(format!(
-        "floaty-plugin-install-{}-{stamp}",
+        "floaty-plugin-install-{}-{stamp}-{seq}",
         std::process::id()
     ));
     std::fs::create_dir_all(&dir).map_err(|e| format!("no scratch folder: {e}"))?;
@@ -902,6 +943,66 @@ mod tests {
         assert!(err.contains("not a .zip"), "{err}");
         let err = install_archive(&dir.join("nope.zip"), &dir.join("plugins"), false).unwrap_err();
         assert!(err.contains("does not exist"), "{err}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn fingerprint_frames_filenames_and_contents_to_prevent_collisions() {
+        let dir = temp("collision");
+        let one = dir.join("one");
+        std::fs::create_dir_all(&one).unwrap();
+        std::fs::write(one.join("a"), b"x\xffb\x00y").unwrap();
+
+        let two = dir.join("two");
+        std::fs::create_dir_all(&two).unwrap();
+        std::fs::write(two.join("a"), b"x").unwrap();
+        std::fs::write(two.join("b"), b"y").unwrap();
+
+        assert_ne!(
+            folder_fingerprint(&one).unwrap(),
+            folder_fingerprint(&two).unwrap()
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn zip_extraction_refuses_traversal_entries_and_installs_valid_zips() {
+        use std::io::Write;
+        let dir = temp("zipcheck");
+        let bad_zip = dir.join("evil.zip");
+        {
+            let f = std::fs::File::create(&bad_zip).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            zw.start_file("../escape.txt", opts).unwrap();
+            zw.write_all(b"pwn").unwrap();
+            zw.finish().unwrap();
+        }
+        let plugins = dir.join("plugins");
+        let err = install_archive(&bad_zip, &plugins, false).unwrap_err();
+        assert!(
+            err.contains("unsafe") || err.contains("outside"),
+            "expected traversal refusal, got: {err}"
+        );
+        assert!(!dir.join("escape.txt").exists());
+
+        let good_zip = dir.join("good.zip");
+        {
+            let f = std::fs::File::create(&good_zip).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            zw.start_file("countdown/plugin.json", opts).unwrap();
+            zw.write_all(manifest("countdown", "1.0.0").as_bytes())
+                .unwrap();
+            zw.start_file("countdown/index.js", opts).unwrap();
+            zw.write_all(b"export default { mount() {} };\n").unwrap();
+            zw.finish().unwrap();
+        }
+        let done = install_archive(&good_zip, &plugins, false).unwrap();
+        assert_eq!(done.id, "countdown");
+        assert!(plugins.join("countdown/index.js").is_file());
         std::fs::remove_dir_all(&dir).ok();
     }
 }

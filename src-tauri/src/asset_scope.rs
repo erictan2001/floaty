@@ -77,21 +77,64 @@ pub(crate) fn allow_asset_path(app: &AppHandle, path_str: &str) {
     }
 }
 
-/// A path as Windows compares it: separators unified, no trailing separator, lowercase.
+/// A path as Windows compares it: extended-length prefix stripped, separators unified,
+/// no trailing separator, lowercase.
 pub(crate) fn path_key(path: &str) -> String {
-    path.trim()
+    let normalized = path
+        .trim()
         .replace('/', "\\")
         .trim_end_matches('\\')
-        .to_ascii_lowercase()
+        .to_ascii_lowercase();
+    normalized
+        .strip_prefix(r"\\?\")
+        .unwrap_or(&normalized)
+        .to_string()
 }
 
-/// Whether `path` is `root` or something inside it. A `..` segment is refused outright: it
-/// is how a path that starts inside a folder ends up somewhere else.
+/// Canonicalize `path` when possible, falling back to canonicalizing its nearest
+/// existing ancestor (with remaining relative components appended) so non-existent
+/// targets or test fixture paths still resolve cleanly without allowing symlinks to escape.
+fn resolve_for_scope(path: &str) -> Option<String> {
+    let raw = std::path::Path::new(path.trim());
+    if raw.as_os_str().is_empty() {
+        return None;
+    }
+    if let Ok(canon) = std::fs::canonicalize(raw) {
+        return Some(path_key(&canon.to_string_lossy()));
+    }
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = raw.to_path_buf();
+    while !cur.exists() {
+        let Some(name) = cur.file_name() else {
+            return Some(path_key(path));
+        };
+        tail.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            return Some(path_key(path));
+        };
+        cur = parent.to_path_buf();
+    }
+    if let Ok(mut canon) = std::fs::canonicalize(&cur) {
+        for seg in tail.into_iter().rev() {
+            canon.push(seg);
+        }
+        return Some(path_key(&canon.to_string_lossy()));
+    }
+    Some(path_key(path))
+}
+
+/// Whether `path` is `root` or something inside it. Refuses `..` segments and
+/// resolves existing symlinks/junctions so links inside `root` cannot escape it.
 pub(crate) fn under_root(path: &str, root: &str) -> bool {
-    let (p, r) = (path_key(path), path_key(root));
-    if r.is_empty() || p.split('\\').any(|segment| segment == "..") {
+    let raw_p = path_key(path);
+    let raw_r = path_key(root);
+    if raw_r.is_empty() || raw_p.split('\\').any(|segment| segment == "..") {
         return false;
     }
+    let (p, r) = match (resolve_for_scope(path), resolve_for_scope(root)) {
+        (Some(p), Some(r)) => (p, r),
+        _ => (raw_p, raw_r),
+    };
     p == r || p.starts_with(&format!("{r}\\"))
 }
 

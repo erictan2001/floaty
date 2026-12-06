@@ -15,7 +15,6 @@
  */
 import { APP_PORT } from "./cdp.mjs";
 import { attach, flag, probe } from "./runtime.mjs";
-import { spawnSync } from "node:child_process";
 import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
 import { deflateSync } from "node:zlib";
 import { tmpdir } from "node:os";
@@ -98,45 +97,29 @@ const CASES = [
   { name: "over-cap-tall.png", w: 300, h: 600, colour: [230, 180, 30] },
 ];
 
-/** Run a PowerShell snippet and return what it wrote to stdout. */
-function ps(script) {
-  const out = spawnSync(
-    "powershell.exe",
-    [
-      "-NoProfile",
-      "-ExecutionPolicy",
-      "Bypass",
-      "-EncodedCommand",
-      Buffer.from(script, "utf16le").toString("base64"),
-    ],
-    { encoding: "utf8" },
-  );
-  return out.stdout ?? "";
-}
-const setClipboard = (text) => ps(`Set-Clipboard -Value '${text.replaceAll("'", "''")}'`);
-
 const dir = mkdtempSync(join(tmpdir(), "floaty-image-probe-"));
 const added = [];
-const clipboard = ps(
-  "[Console]::OutputEncoding = [Text.Encoding]::UTF8; [Console]::Out.Write([string](Get-Clipboard -Raw))",
-);
 try {
+  const settings = await app.invoke("floaty_get_settings");
+  const root = settings && settings.files_root ? String(settings.files_root) : "";
+  if (!root) {
+    skip("files_root is not configured");
+  }
   for (const [i, c] of CASES.entries()) {
-    const file = join(dir, c.name);
+    const file = join(root, c.name);
     writeFileSync(file, makePng(c.w, c.h, c.colour));
     try {
-      setClipboard(file);
-      await app.invoke("floaty_clipboard_paste", { x: 200 + i * 40, y: 200 + i * 40 });
+      await app.invoke("floaty_sync_files", { root });
       const rec = (await app.invoke("floaty_list")).find(
         (r) => basename(r.data?.target ?? "") === c.name,
       );
-      if (!rec) throw new Error("the paste left no floatie for it");
+      if (!rec) throw new Error("the sync left no floatie for it");
       // The record comes back without an icon: resolution is lazy, and this is the call that
       // does it — the same one a widget makes when it mounts.
       const icon = await app.invoke("floaty_icon", { id: rec.id });
       added.push({ ...c, id: rec.id, target: rec.data.target, icon: icon ?? "" });
     } catch (e) {
-      check(false, `${c.name}: could not be pasted onto the desktop — ${e}`);
+      check(false, `${c.name}: could not be synced onto the desktop — ${e}`);
     }
   }
 
@@ -208,7 +191,6 @@ try {
     rmSync(target, { force: true });
   }
   rmSync(dir, { recursive: true, force: true });
-  setClipboard(clipboard);
   await app.close();
 }
 finish();

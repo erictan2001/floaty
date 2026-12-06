@@ -9,9 +9,10 @@
 use crate::*;
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 use tauri::AppHandle;
+use tokio::sync::watch;
 
 /// How long one fetch may take, from the request to the last byte of the answer.
 const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
@@ -25,14 +26,37 @@ struct Attempt {
     outcome: Result<String, String>,
 }
 
+type Key = (String, String);
+
 // shortcut: the cache lives in memory, so a restart fetches again; upgrade when restarts must not refetch: keep the last result and its time in the record's data
-static ATTEMPTS: Mutex<Option<HashMap<(String, String), Attempt>>> = Mutex::new(None);
+static ATTEMPTS: Mutex<Option<HashMap<Key, Attempt>>> = Mutex::new(None);
+type FetchOutcome = Result<String, String>;
+type InFlightMap = HashMap<Key, watch::Receiver<Option<FetchOutcome>>>;
+static IN_FLIGHT: LazyLock<Mutex<InFlightMap>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Drop cached source responses for one plugin (called on install/replace/uninstall).
+pub(crate) fn invalidate(kind: &str) {
+    if let Ok(mut guard) = ATTEMPTS.lock() {
+        if let Some(map) = guard.as_mut() {
+            map.retain(|(k, _), _| k != kind);
+        }
+    }
+}
+
+/// Drop all cached source responses (called on plugin folder rescan).
+pub(crate) fn invalidate_all() {
+    if let Ok(mut guard) = ATTEMPTS.lock() {
+        if let Some(map) = guard.as_mut() {
+            map.clear();
+        }
+    }
+}
 
 /// The text of a plugin's declared source, fetched at most once per its cadence.
 ///
 /// Every call within the cadence gets the same answer: the text of the last attempt, or its
 /// error. A failed attempt counts as an attempt, so a source that is down is not hammered.
-// shortcut: URLs are fixed in the manifest, so the page cannot pick a destination or send input; upgrade when a plugin needs runtime input: numeric fields, range-checked and shown at approval
+/// Concurrent callers for the same source share the active fetch instead of failing immediately.
 #[tauri::command]
 pub(crate) async fn floaty_source(
     kind: String,
@@ -62,17 +86,86 @@ pub(crate) async fn floaty_source(
 
     let key = (kind.clone(), name.clone());
     let cadence = Duration::from_secs(source.every_secs);
-    if let Some(answer) = claim(&key, cadence) {
-        return answer;
+    match acquire(&key, cadence) {
+        Acquire::Cached(answer) => answer,
+        Acquire::Wait(mut rx) => {
+            while rx.borrow_and_update().is_none() {
+                if rx.changed().await.is_err() {
+                    return Err("the active fetch did not report a result".into());
+                }
+            }
+            rx.borrow()
+                .clone()
+                .unwrap_or_else(|| Err("the active fetch did not report a result".into()))
+        }
+        Acquire::Leader(tx) => {
+            struct InFlightGuard {
+                key: Key,
+                tx: Option<watch::Sender<Option<Result<String, String>>>>,
+            }
+            impl Drop for InFlightGuard {
+                fn drop(&mut self) {
+                    IN_FLIGHT
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&self.key);
+                    if let Some(tx) = self.tx.take() {
+                        let _ = tx.send(Some(Err("source fetch cancelled".into())));
+                    }
+                }
+            }
+            let mut guard = InFlightGuard {
+                key: key.clone(),
+                tx: Some(tx),
+            };
+            let outcome = fetch(&app, &kind, &name, &source.url).await;
+            if let Some(tx) = guard.tx.take() {
+                finish_leader(&key, &tx, outcome.clone());
+            }
+            outcome
+        }
     }
-    let outcome = fetch(&app, &kind, &name, &source.url).await;
-    record(&key, outcome.clone());
-    outcome
 }
 
-/// Either the answer this source gave within its cadence (`Some`), or the claim on the next
-/// attempt (`None`). Holding the claim is what keeps two calls at once from fetching twice.
-fn claim(key: &(String, String), cadence: Duration) -> Option<Result<String, String>> {
+enum Acquire {
+    Cached(Result<String, String>),
+    Wait(watch::Receiver<Option<Result<String, String>>>),
+    Leader(watch::Sender<Option<Result<String, String>>>),
+}
+
+fn acquire(key: &Key, cadence: Duration) -> Acquire {
+    {
+        let guard = ATTEMPTS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(attempt) = guard.as_ref().and_then(|map| map.get(key)) {
+            if attempt.at.elapsed() < cadence {
+                return Acquire::Cached(attempt.outcome.clone());
+            }
+        }
+    }
+    let mut flight = IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(rx) = flight.get(key) {
+        return Acquire::Wait(rx.clone());
+    }
+    let (tx, rx) = watch::channel(None);
+    flight.insert(key.clone(), rx);
+    Acquire::Leader(tx)
+}
+
+fn finish_leader(
+    key: &Key,
+    tx: &watch::Sender<Option<Result<String, String>>>,
+    outcome: Result<String, String>,
+) {
+    record(key, outcome.clone());
+    IN_FLIGHT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(key);
+    let _ = tx.send(Some(outcome));
+}
+
+#[cfg(test)]
+fn claim(key: &Key, cadence: Duration) -> Option<Result<String, String>> {
     let mut guard = ATTEMPTS.lock().unwrap_or_else(|e| e.into_inner());
     let map = guard.get_or_insert_with(HashMap::new);
     match map.get_mut(key) {
@@ -94,11 +187,16 @@ fn claim(key: &(String, String), cadence: Duration) -> Option<Result<String, Str
     }
 }
 
-fn record(key: &(String, String), outcome: Result<String, String>) {
+fn record(key: &Key, outcome: Result<String, String>) {
     let mut guard = ATTEMPTS.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(attempt) = guard.as_mut().and_then(|map| map.get_mut(key)) {
-        attempt.outcome = outcome;
-    }
+    let map = guard.get_or_insert_with(HashMap::new);
+    map.insert(
+        key.clone(),
+        Attempt {
+            at: Instant::now(),
+            outcome,
+        },
+    );
 }
 
 /// One attempt: resolve the host, refuse anything that is not public, then ask over HTTPS for
@@ -134,7 +232,11 @@ async fn fetch(app: &AppHandle, kind: &str, name: &str, url: &str) -> Result<Str
         app,
         &format!("[net] {kind} {name} GET {host}{}", parsed.path()),
     );
-    let client = client_for(&host, resolved[0], port)?;
+    let addrs: Vec<SocketAddr> = resolved
+        .into_iter()
+        .map(|ip| SocketAddr::new(ip, port))
+        .collect();
+    let client = client_for(&host, &addrs)?;
     let mut answer = client
         .get(parsed)
         .send()
@@ -155,8 +257,8 @@ async fn fetch(app: &AppHandle, kind: &str, name: &str, url: &str) -> Result<Str
     Ok(String::from_utf8_lossy(&body).into_owned())
 }
 
-/// The client a source is fetched with, pinned to the address the host resolved to.
-fn client_for(host: &str, addr: IpAddr, port: u16) -> Result<reqwest::Client, String> {
+/// The client a source is fetched with, pinned to all verified public addresses the host resolved to.
+fn client_for(host: &str, addrs: &[SocketAddr]) -> Result<reqwest::Client, String> {
     // The updater installs this only when it checks for updates, and a source may be fetched first.
     let _ = rustls::crypto::ring::default_provider().install_default();
     // shortcut: GET only, no headers, no key; upgrade when a source needs a key: the Windows credential store, with headers set in Rust only
@@ -165,7 +267,7 @@ fn client_for(host: &str, addr: IpAddr, port: u16) -> Result<reqwest::Client, St
         .timeout(FETCH_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none())
         .user_agent(concat!("Floaty/", env!("CARGO_PKG_VERSION")))
-        .resolve(host, SocketAddr::new(addr, port))
+        .resolve_to_addrs(host, addrs)
         .build()
         .map_err(|e| e.to_string())
 }
@@ -176,7 +278,7 @@ fn client_for(host: &str, addr: IpAddr, port: u16) -> Result<reqwest::Client, St
 pub(crate) fn is_public(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
-            let [a, b, _, _] = v4.octets();
+            let [a, b, c, _] = v4.octets();
             !(v4.is_loopback()
                 || v4.is_unspecified()
                 || v4.is_multicast()
@@ -186,19 +288,47 @@ pub(crate) fn is_public(ip: IpAddr) -> bool {
                 || a == 10
                 || (a == 100 && (64..=127).contains(&b))
                 || (a == 172 && (16..=31).contains(&b))
+                || (a == 192 && b == 0 && (c == 0 || c == 2))
+                || (a == 192 && b == 88 && c == 99)
                 || (a == 192 && b == 168)
-                || a >= 240)
+                || (a == 198 && (b == 18 || b == 19))
+                || (a == 198 && b == 51 && c == 100)
+                || (a == 203 && b == 0 && c == 113)
+                || a >= 224)
         }
         IpAddr::V6(v6) => {
             if let Some(v4) = v6.to_ipv4_mapped() {
                 return is_public(IpAddr::V4(v4));
             }
-            let first = v6.segments()[0];
+            let seg = v6.segments();
+            // IPv4-compatible (::/96)
+            if seg[0..6] == [0; 6] {
+                let v4 = std::net::Ipv4Addr::new(
+                    (seg[6] >> 8) as u8,
+                    seg[6] as u8,
+                    (seg[7] >> 8) as u8,
+                    seg[7] as u8,
+                );
+                return !v6.is_loopback() && !v6.is_unspecified() && is_public(IpAddr::V4(v4));
+            }
+            // NAT64 well-known & local-use (64:ff9b::/96, 64:ff9b:1::/48)
+            if (seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2..6] == [0; 4])
+                || (seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0x0001)
+            {
+                return false;
+            }
+            let first = seg[0];
             !(v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
-                || (first & 0xfe00) == 0xfc00
-                || (first & 0xffc0) == 0xfe80)
+                || (first == 0x0100 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0) // 100::/64 discard
+                || (first == 0x2001 && seg[1] == 0x0000) // Teredo 2001::/32
+                || (first == 0x2001 && seg[1] == 0x0002 && seg[2] == 0x0000) // Benchmarking 2001:2::/48
+                || (first == 0x2001 && seg[1] == 0x0db8) // Documentation 2001:db8::/32
+                || first == 0x2002 // 6to4 2002::/16
+                || (first & 0xfe00) == 0xfc00 // ULA fc00::/7
+                || (first & 0xffc0) == 0xfe80 // Link-local fe80::/10
+                || (first & 0xffc0) == 0xfec0) // Site-local fec0::/10
         }
     }
 }
@@ -233,6 +363,9 @@ mod tests {
             "172.16.0.1",
             "172.31.255.1",
             "192.168.1.1",
+            "192.0.0.1",
+            "192.0.2.1",
+            "198.18.0.1",
             "169.254.169.254",
             "100.64.0.1",
             "0.0.0.0",
@@ -240,6 +373,12 @@ mod tests {
             "240.0.0.1",
             "::1",
             "::",
+            "::127.0.0.1",
+            "64:ff9b::10.0.0.1",
+            "2002:7f00:0001::1",
+            "2001:db8::1",
+            "100::1",
+            "fec0::1",
             "fc00::1",
             "fe80::1",
             "ff02::1",
@@ -251,7 +390,8 @@ mod tests {
 
     #[test]
     fn a_client_can_be_built() {
-        let built = client_for("example.com", "93.184.216.34".parse().unwrap(), 443);
+        let addr: SocketAddr = "93.184.216.34:443".parse().unwrap();
+        let built = client_for("example.com", &[addr]);
         assert!(built.is_ok(), "{}", built.unwrap_err());
     }
 

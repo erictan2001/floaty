@@ -28,6 +28,12 @@ tauri-plugin-global-shortcut = "2"
 tauri-plugin-updater = "2"
 # SHA-256 over plugin folders: the fingerprint that plugin approval compares against
 sha2 = "0.10"
+# pure-Rust zip unpacking for plugin archives (no shell/Expand-Archive)
+zip = { version = "4", default-features = false, features = ["deflate-flate2"] }
+# async synchronization primitives (undo serialization, plugin source coalescing)
+tokio = { version = "1", features = ["sync"] }
+# native PNG encoding for shell icon extraction without PowerShell/WPF
+png = { version = "0.18", default-features = false }
 # plugin sources: the one place Floaty makes outside requests, for addresses a plugin declared.
 # The updater already pulls this version with rustls, so this adds no second TLS stack.
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }

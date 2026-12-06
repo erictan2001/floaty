@@ -21,6 +21,35 @@ type AppScan = (std::time::Instant, Vec<DiscoveredApp>);
 pub(crate) static APP_SCAN: std::sync::LazyLock<Mutex<Option<AppScan>>> =
     std::sync::LazyLock::new(|| Mutex::new(None));
 
+/// Normalized target paths returned by the most recent palette searches,
+/// so `floaty_palette_run` only opens targets surfaced by the backend itself.
+static LAST_PALETTE_TARGETS: std::sync::LazyLock<Mutex<HashSet<String>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashSet::new()));
+
+fn is_allowed_palette_target(app: &AppHandle, raw_path: &str) -> bool {
+    let key = asset_scope::path_key(raw_path);
+    if key.is_empty() {
+        return false;
+    }
+    if LAST_PALETTE_TARGETS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&key)
+    {
+        return true;
+    }
+    if is_desktop_item(app, raw_path) || was_scanned(raw_path) {
+        return true;
+    }
+    store::with(app, |s| {
+        s.iter().any(|rec| {
+            record_path(rec)
+                .map(|p| asset_scope::same_path(&p, raw_path))
+                .unwrap_or(false)
+        })
+    })
+}
+
 pub(crate) fn cached_apps() -> Vec<DiscoveredApp> {
     const TTL: std::time::Duration = std::time::Duration::from_secs(300);
     if let Ok(guard) = APP_SCAN.lock() {
@@ -181,6 +210,19 @@ pub(crate) fn palette_search(app: &AppHandle, query: &str) -> Vec<palette::Palet
     }
 
     let keys: Vec<String> = candidates.iter().map(|(key, _)| key.clone()).collect();
+    {
+        let mut allowed = LAST_PALETTE_TARGETS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for (_, hit) in &candidates {
+            if let Some(p) = &hit.path {
+                let key = asset_scope::path_key(p);
+                if !key.is_empty() {
+                    allowed.insert(key);
+                }
+            }
+        }
+    }
     let mut hits: Vec<palette::PaletteHit> = palette::rank(query, &keys, palette::MAX_HITS)
         .into_iter()
         .map(|index| candidates[index].1.clone())
@@ -258,6 +300,9 @@ pub(crate) async fn floaty_palette_run(
         "app" | "file" | "folder" => {
             if path.trim().is_empty() {
                 return Err("nothing to open".to_string());
+            }
+            if !is_allowed_palette_target(&app, &path) {
+                return Err("refused: target was not returned by launcher search".to_string());
             }
             launch_target(&app, &path)?;
             Ok(PaletteRun {

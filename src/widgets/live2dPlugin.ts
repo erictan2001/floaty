@@ -7,12 +7,7 @@ import {
   type PinMenuApi,
   type WidgetRecord,
 } from "./lib";
-import type {
-  FloatyPlugin,
-  PluginRecord,
-  PluginSettingsContext,
-  WidgetControlContext,
-} from "./plugin";
+import type { FloatyPlugin, PluginRecord } from "./plugin";
 
 export interface Live2dModelEntry {
   name: string;
@@ -269,12 +264,11 @@ export const live2dPlugin: FloatyPlugin = {
       if (browse.disabled) return;
       browse.disabled = true;
       try {
-        const { open } = await import("@tauri-apps/plugin-dialog");
-        const picked = await open({ directory: true, multiple: false });
-        if (typeof picked === "string" && picked) {
+        const picked = await invoke<string>("floaty_pick_live2d_root");
+        if (picked) {
           currentRoot = picked;
           updatePathLabel();
-          await ctx.updateSettings({ live2d_root: picked });
+          await ctx.updateSettings({ live2d_root: picked }, { now: true });
           await runScan();
         }
       } catch {
