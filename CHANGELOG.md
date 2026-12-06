@@ -70,6 +70,20 @@ The plugin API version is a different number with a policy of its own — see
 - **Tidy lays the icons around every other floatie on the desktop.** Notes, clocks, panels
   and pinned widgets, on either layer, keep their places and are counted as obstacles
   instead of being ignored while icons were stacked underneath them.
+- **Fullscreen presence, multi-monitor palette, and sleep recovery reliability.** Presence
+  hiding no longer fights Show Desktop protection or triggers false occlusion repairs while a
+  fullscreen app is in front, audio capture pauses/resumes without corrupting widget
+  refcounts, the launcher palette opens centered on the pointer's monitor, stacked monitors
+  resolve accurately, and overlay rebuilds dispatch cleanly onto the main thread.
+- **Redo hotkey conflict, undo/file durability, and desktop parity.** Changed global redo from
+  `Ctrl+Shift+Z` to `Ctrl+Alt+Shift+Z`, serialized undo/redo off Tokio workers, made folder
+  renames and Explorer drops undoable, added crash recovery for Focus Flow motion settings,
+  resolved OneDrive Desktop redirection via `FOLDERID_Desktop`, and prevented Windows reserved
+  device names in renames.
+- **Widget lifecycle and accessibility fixes.** Fixed Live2D wheel-zoom boundary clamping,
+  visualizer `--viz-level` smoothing, clock slot scaling, `n/a` readout for unavailable GPUs,
+  sticky-note flush on dispose, ARIA combobox attributes in the launcher, and ARIA labels on
+  settings inputs.
 
 ### Security
 
@@ -79,6 +93,13 @@ The plugin API version is a different number with a policy of its own — see
   folder. A save cannot change what a floatie launches. Floaty's windows cannot navigate to
   outside pages or open new windows. Listing a folder no longer widens what the webview may
   read: the static asset scope is `$APPDATA` and `$RESOURCE`.
+- **Hardened capability boundaries, archives, shortcuts, and root pickers.** Replaced the
+  wildcard capability file with per-window manifests, switched `.lnk` creation and plugin ZIP
+  extraction from PowerShell to native Win32 COM and pure-Rust ZIP staging with streaming
+  SHA-256 verification, gated desktop/Live2D root changes and scans through native folder
+  dialogs, allowlisted `floaty_palette_run` and `floaty_undo_checkpoint` server-side,
+  expanded SSRF IPv4/IPv6 filtering, and documented proprietary Live2D runtimes in
+  `THIRD_PARTY_NOTICES.md`.
 
 ## 0.3.0 - 2026-10-27
 

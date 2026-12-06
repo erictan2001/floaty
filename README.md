@@ -22,7 +22,7 @@ on your wallpaper. It is **Windows 10 and 11 only**.
 2. Run it. SmartScreen may warn that the app is unsigned: choose _More info_ →
    _Run anyway_.
 3. On first run, pick the folder Floaty should use as your desktop. Your real Desktop
-   is the usual answer; you can change it later in **Settings → General**.
+   is the usual answer; you can change it later in **Settings → Files**.
 
 ![Floaty on a desktop](screenshots/desktop-screenshot.png)
 
@@ -30,8 +30,8 @@ on your wallpaper. It is **Windows 10 and 11 only**.
 
 **Your folder is the desktop.** Point Floaty at a folder and everything inside it
 becomes a floatie. It watches the folder, so a file you add, rename or delete in
-Explorer shows up, moves or vanishes on the desktop straight away. There is no sync
-button, because there is nothing to sync — the desktop *is* the folder.
+Explorer shows up, moves or vanishes on the desktop straight away (and **Settings → Files**
+also has a manual **sync now** trigger when needed).
 
 **The files are real.** When you drop one floatie onto another they become a folder,
 and the files genuinely move into it on disk. Removing a file floatie sends it to the
@@ -69,7 +69,7 @@ npm run tauri dev
 ```
 
 The first run asks which folder to use as your desktop — your real Desktop is the
-usual answer, and you can change it later in **Settings → General**. Everything
+usual answer, and you can change it later in **Settings → Files**. Everything
 Floaty stores lives in `%APPDATA%\com.floaty.app\`; the log is
 `%APPDATA%\com.floaty.app\floaty.log`, and it rotates rather than being wiped.
 
@@ -83,16 +83,16 @@ framework: each widget builds its own DOM and throws the tree away when it
 re-renders. Everything on screen is one full-screen transparent overlay window per
 monitor, so the GPU cost tracks the overlay, not the number of widgets.
 
-| I want to... | Read |
-| --- | --- |
-| understand why it behaves the way it does | [How Floaty thinks](docs/CONCEPTS.md) |
-| use or write a widget | [Widgets, plugins and settings](docs/WIDGETS.md) |
-| build it, run it, check it | [Working on Floaty](docs/DEVELOPING.md) |
-| write a plugin | [docs/PLUGINS.md](docs/PLUGINS.md) |
-| contribute to Floaty | [Contributing Guidelines](CONTRIBUTING.md) |
-| report a security vulnerability | [Security Policy](SECURITY.md) |
-| see what changed in each release | [Changelog](CHANGELOG.md) |
-| publish a version | [Shipping a release](docs/RELEASING.md) |
+| I want to...                              | Read                                             |
+| ----------------------------------------- | ------------------------------------------------ |
+| understand why it behaves the way it does | [How Floaty thinks](docs/CONCEPTS.md)            |
+| use or write a widget                     | [Widgets, plugins and settings](docs/WIDGETS.md) |
+| build it, run it, check it                | [Working on Floaty](docs/DEVELOPING.md)          |
+| write a plugin                            | [docs/PLUGINS.md](docs/PLUGINS.md)               |
+| contribute to Floaty                      | [Contributing Guidelines](CONTRIBUTING.md)       |
+| report a security vulnerability           | [Security Policy](SECURITY.md)                   |
+| see what changed in each release          | [Changelog](CHANGELOG.md)                        |
+| publish a version                         | [Shipping a release](docs/RELEASING.md)          |
 
 ![The General settings pane](screenshots/settings-general.png)
 
@@ -106,4 +106,4 @@ Floaty makes two kinds of outside request: the update check, which runs when you
 
 ## License
 
-See [LICENSE](LICENSE).
+See [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) (for bundled Live2D runtimes and third-party dependencies).

@@ -121,7 +121,7 @@ survives an update that installs the app somewhere new; and if the write fails, 
 switch goes back to where it was rather than promising a start that will not
 happen.
 
-![The widget tray: notes, clock, Live2D, visualizer, system monitor](../screenshots/widgets.png)
+![Widgets and desktop floaties on the overlay](../screenshots/desktop-screenshot.png)
 
 ---
 

@@ -41,7 +41,7 @@ do it; it is a promise not to forget it. When something is fixed, delete the lin
   probe that samples once instead is still wrong. That is also the shape of the older
   "`app-ready` times out even when the app is up" report, which has not reproduced since the
   liveness check moved into `attach()`.
-- `tauri-plugin-single-instance` (`src-tauri/src/lib.rs:93`) means a *second* floaty exits before `setup`
+- `tauri-plugin-single-instance` (`src-tauri/src/lib.rs:93`) means a _second_ floaty exits before `setup`
   and never opens its debug port, so a fixture probe (`verify/redo.mjs`, `drag.mjs`, `presence.mjs`) cannot
   run while the user's app is up: it fails with "the app never came up". Its own Vite and its own cargo
   target are not enough — the app has to be stopped first. `runtime.launch()` should say that instead of
@@ -59,7 +59,7 @@ do it; it is a promise not to forget it. When something is fixed, delete the lin
   group/merge path now, not a drop.
 - `placement.clampTo` is the clamp, but appicon clamps flush to the edge while folder keeps 16px clear
   (`appicon.ts:305-306`, `folder.ts:141-145`, `:327-328`). The duplicated constant is folded into `GRID.edge`;
-  whether the two *semantics* should be one is a design call nobody has made.
+  whether the two _semantics_ should be one is a design call nobody has made.
 - `pluginManifest::manifestFor` (`pluginManifest.ts:94`) is exported and read by nobody — the three accessors
   above it walk the `entries` map directly.
 - `verify/panel-drag.mjs`'s 12×100ms cadence is the instrument, but the loop ends on a stopwatch: a snap-back
@@ -88,3 +88,4 @@ do it; it is a promise not to forget it. When something is fixed, delete the lin
 - Theme knob: accent colour and panel opacity are hardcoded.
 - Settings export / import / reset.
 - Per-core CPU and disk/network rows in the system monitor.
+- Upgrade PixiJS (`pixi.js` / `@pixi/unsafe-eval` `^6.5.10`) and Live2D integration (`pixi-live2d-display` `^0.4.0`) to PixiJS v8 once `pixi-live2d-display` compatibility is verified (tracked alongside third-party Cubism Core runtime constraints in [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md)).

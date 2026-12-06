@@ -8,8 +8,8 @@ Security fixes are released for the latest published version of Floaty:
 
 | Version | Supported          |
 | ------- | ------------------ |
-| 0.2.x   | :white_check_mark: |
-| < 0.2.0 | :x:                |
+| 0.3.x   | :white_check_mark: |
+| < 0.3.0 | :x:                |
 
 ## Reporting a Vulnerability
 
@@ -23,6 +23,7 @@ Instead, please report security issues via one of the following methods:
 ### What to Include
 
 Please provide:
+
 - A description of the vulnerability and its potential impact.
 - Step-by-step instructions or proof-of-concept code to reproduce the issue.
 - Details of your environment (Windows version, Floaty version, multi-monitor configuration).
@@ -37,6 +38,7 @@ Please provide:
 ## Security Architecture & Invariants
 
 When contributing or auditing code, keep the following security properties in mind:
+
 - **Desktop Isolation:** Floaty must only manipulate files located within the configured `files_root` or the user's Desktop folder. Deletions must go to the Recycle Bin rather than permanently deleting without user confirmation.
 - **Plugin Approvals:** Third-party plugins must be fingerprinted and explicitly approved by the user before execution.
 - **Updater Integrity:** The automatic updater enforces Minisign cryptographic signature verification using the embedded public key before applying any update bundle.
@@ -48,10 +50,10 @@ A third-party plugin is code that runs with floaty's access. Approval records wh
 ### What plugin JavaScript can reach
 
 - **Its own widget DOM.** The module is imported into every window that draws or configures it: the overlay (`desktop-overlay` / `top-overlay`) in overlay mode, `widget-<id>` in per-window mode (`spawn_widget`), and the settings window (`renderSettings`, `renderWidgetControls`). It shares that page's JavaScript realm.
-- **IPC, the allowlist is not a boundary.** `capabilities/default.json` applies to all windows (`"windows": ["*"]`) but grants only core window calls and dialog. It does not list floaty's own commands. Those come from `generate_handler!` in `lib.rs`. Tauri 2.11 checks app commands against capabilities only when the app has an app manifest (`has_app_manifest`, `webview/mod.rs`), and this app has none. So any local webview can call them. Remote origins are still rejected. This is from reading the source, not a runtime test. `createScopedPluginApi` (`src/widgets/plugin.ts`) filters only the `api.invoke` object it hands a plugin to `ALLOWED_PLUGIN_COMMANDS`. Code that imports `@tauri-apps/api/core` or uses the Tauri internals directly is not filtered. Unverified: whether something else blocks that path. Treat the allowlist as a guard against mistakes.
-- **Files.** The static asset protocol scope in `tauri.conf.json` is `$APPDATA` and `$RESOURCE`. Floaty adds the folders it is pointed at (the desktop folder and the Live2D folder) at runtime; listing a folder adds nothing. The CSP allows `asset:` in `connect-src`, so a plugin can read any file in that scope by fetching its asset URL. Writes are not covered by the scope. Writes through floaty's own commands are not audited here.
-- **Network.** The CSP has no `https:` source in `script-src` or `connect-src`, so the pages cannot fetch arbitrary addresses. Floaty's own outside requests are the update check, a button in the settings window, and a plugin's declared `sources`, which Rust fetches under the rules in [PLUGINS.md](docs/PLUGINS.md#apiversion-3). The CSP part is unverified at runtime.
-- **Guards on the commands that change the desktop.** Install, approve and remove answer in a native dialog the page cannot click. A launcher is made only from a program the app scan found; the desktop takes a file only when it was dropped or pasted; a folder takes only items the desktop holds; a Live2D model must be in the Live2D folder; a save cannot change what a floatie launches; and the windows cannot navigate to outside pages. Not covered yet: `floaty_set_settings` can change the desktop folder without a dialog, `floaty_clipboard_paste` can be called by any local page and takes whatever file or path is on the clipboard, and `floaty_root_guard` names the contents of any folder it is given.
+- **IPC and per-window capabilities.** Capabilities are split by window label (`capabilities/overlay.json`, `capabilities/settings.json`, `capabilities/palette.json`, `capabilities/widget.json`) instead of a single wildcard capability file. `createScopedPluginApi` (`src/widgets/plugin.ts`) still filters the plugin's `api.invoke` helper to `ALLOWED_PLUGIN_COMMANDS` as a defense-in-depth guard inside shared webview realms.
+- **Files.** The static asset protocol scope in `tauri.conf.json` is `$APPDATA` and `$RESOURCE`. Floaty adds the folders it is pointed at (the desktop folder and the Live2D folder) at runtime; listing a folder adds nothing. The CSP allows `asset:` in `connect-src`, so a plugin can read files in that scope by fetching their asset URL.
+- **Network.** The CSP has no `https:` source in `script-src` or `connect-src`, so the pages cannot fetch arbitrary addresses. Floaty's own outside requests are the update check, a button in the settings window, and a plugin's declared `sources`, which Rust fetches only over HTTPS port 443 after DNS resolution filtering private/loopback/link-local IPv4 and IPv6 addresses (`src-tauri/src/plugin_source.rs`).
+- **Guards on commands that change the desktop.** Install, approve, remove, and picking desktop/Live2D roots all confirm through native dialogs (`floaty_pick_root`, `floaty_pick_live2d_root`, `floaty_install_plugin`, `floaty_plugin_trust`, `floaty_uninstall_plugin`). `floaty_set_settings`, `floaty_root_guard`, `floaty_sync_files`, and `floaty_scan_models` accept only paths matching the stored root or a dialog-picked path. Clipboard paste (`clipboard_paste_at`) is internal to the Rust global hotkey, `floaty_palette_run` accepts only hits returned by the last backend search, `floaty_undo_checkpoint` snapshots existing backend store records by ID, `save` locks `folder` paths and approved widget kinds, and windows cannot navigate to external origins.
 
 ### Approval is a fingerprint, not a sandbox
 

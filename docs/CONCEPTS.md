@@ -16,7 +16,7 @@ entry in it, and the backend keeps the two in step:
   that outruns the 64 KiB change buffer is not dropped: it asks for a full
   reconcile of the root and says so in the log.
 - Removal is guarded hard: records come off the desktop only when the directory
-  could be read *and* every entry in it was readable, and only for entries that
+  could be read _and_ every entry in it was readable, and only for entries that
   are direct children of the root. A transient read failure must not delete
   someone's icons.
 - Dragging a file or directory out of a folder moves it on disk into the parent
@@ -37,17 +37,17 @@ resolved from the shell and cached in the record.
 Motion is one shared setting across every desktop item, collected in the settings
 window's Motion section:
 
-| Setting | What it does |
-| --- | --- |
-| `gravity`, `bounce` | how an icon falls and how it settles |
-| `float_amplitude` | how far a resting icon rises, in px — the same travel in every mode |
-| `float_period` | seconds per bob, in every mode |
-| `float_spread` | wave only: how much of the cycle separates one icon from the next |
-| `animated_ratio` | percentage of icons that float at all; the rest sit still |
-| `animation_mode` | `wave` (the bob travels from icon to icon), `sync` (all together), `gentle` (a slow continuous drift) or `static` |
-| `single_click`, `double_click` | `drop` / `hop` / `nothing`, and `launch` / `drop` / `nothing` |
+| Setting                        | What it does                                                                                                      |
+| ------------------------------ | ----------------------------------------------------------------------------------------------------------------- |
+| `gravity`, `bounce`            | how an icon falls and how it settles                                                                              |
+| `float_amplitude`              | how far a resting icon rises, in px — the same travel in every mode                                               |
+| `float_period`                 | seconds per bob, in every mode                                                                                    |
+| `float_spread`                 | wave only: how much of the cycle separates one icon from the next                                                 |
+| `animated_ratio`               | percentage of icons that float at all; the rest sit still                                                         |
+| `animation_mode`               | `wave` (the bob travels from icon to icon), `sync` (all together), `gentle` (a slow continuous drift) or `static` |
+| `single_click`, `double_click` | `drop` / `hop` / `nothing`, and `launch` / `drop` / `nothing`                                                     |
 
-A mode changes the *pattern*, never the height or the period: `float_amplitude` is
+A mode changes the _pattern_, never the height or the period: `float_amplitude` is
 the travel in every mode, and `float_spread` orders the wave by where the icons
 are on the desktop, so the ripple crosses the screen instead of scattering.
 
@@ -63,8 +63,8 @@ findable by name as well as a program. Type, `Enter` opens the top row, arrows m
 down the list, `Escape` closes it — and a row that is a widget rather than a file
 says so instead of pretending it launched something. The ranking is the part that
 matters: an exact name beats a name that starts with what you typed, which beats a
-match at a word boundary (typing `code` reaches *Visual Studio Code* before
-*Barcode*), which beats a match inside a word, which beats initials (`vsc`). The app
+match at a word boundary (typing `code` reaches _Visual Studio Code_ before
+_Barcode_), which beats a match inside a word, which beats initials (`vsc`). The app
 list is cached for five minutes, icons are only resolved for the rows actually
 shown, and the window is built once and then only shown and hidden. The tray's
 **Search…** opens the same thing: if another app already owns the key you chose,
@@ -76,12 +76,12 @@ even columns — a mid-screen slot for an icon that falls would be a place it le
 the moment it was mounted again. Panels and notes keep their places and the grid
 lays itself around them. **Ctrl+Alt+Z** from anywhere, or the undo button in the
 General section, puts back the last change: a removed floatie, a recycled file (out of
-the Recycle Bin, by name), an ungroup, a grouping, or a tidy. **Ctrl+Shift+Z** — or
+the Recycle Bin, by name), an ungroup, a grouping, or a tidy. **Ctrl+Alt+Shift+Z** — or
 the redo button beside it — replays an undone change, files and all: the same file
 goes back into the same folder, and nothing else moves. Both stacks hold the last
 sixteen changes of the running session; nothing is written to disk for them.
 
-Both keys are *global*, so floaty takes them from every other application while it
+Both keys are _global_, so floaty takes them from every other application while it
 is running. That is the price of the desktop never taking focus: a window that must
 not steal focus cannot see a keystroke of its own, so the only way it can hear one is
 to claim it from the OS. The launcher's key is configurable; these two are not.
@@ -132,13 +132,13 @@ layout is not restored automatically at stop.
 
 The desktop layer is a Windows-level policy, not a Tauri flag: those windows carry
 `WS_EX_TOOLWINDOW` (no taskbar button, out of alt-tab), survive `SWP_HIDEWINDOW`
-from *Show desktop*, and get a 1 px recovery nudge plus a power-event pass after
+from _Show desktop_, and get a 1 px recovery nudge plus a power-event pass after
 sleep or display-off — the overlay is the thing that goes missing, so it is the
 thing that gets repaired. The policy is gated on one predicate
 (`is_desktop_layer_label`), because applying it to an ordinary window takes away
 its taskbar button and breaks minimise and drag.
 
-![Two screens, one drag: a floatie handed from one overlay to the other](../screenshots/two-screens.png)
+With multiple monitors attached, Floaty spawns one overlay window per screen (`desktop-overlay` and `desktop-overlay-1`, `top-overlay` and `top-overlay-1`) so a floatie dragged across a monitor seam is handed seamlessly to the destination overlay at that monitor's DPI scale.
 
 ## Outside requests
 
