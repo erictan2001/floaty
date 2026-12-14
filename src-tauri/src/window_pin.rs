@@ -32,6 +32,12 @@ pub(crate) mod desktop_pin {
     const WS_THICKFRAME: isize = 0x00040000;
     const WS_BORDER: isize = 0x00800000;
     const WS_DLGFRAME: isize = 0x00400000;
+    const WS_SYSMENU: isize = 0x00080000;
+    const WS_MINIMIZEBOX: isize = 0x00020000;
+    const WS_MAXIMIZEBOX: isize = 0x00010000;
+    #[cfg(test)]
+    const WS_CHILD: isize = 0x40000000;
+    const WS_EX_TOPMOST: isize = 0x00000008;
     const WS_EX_TOOLWINDOW: isize = 0x00000080;
     const WS_EX_APPWINDOW: isize = 0x00040000;
 
@@ -49,8 +55,12 @@ pub(crate) mod desktop_pin {
     const SWP_NOACTIVATE: u32 = 0x0010;
     const SWP_FRAMECHANGED: u32 = 0x0020;
     const SWP_HIDEWINDOW: u32 = 0x0080;
+    const HWND_TOP: isize = 0;
     const HWND_TOPMOST: isize = -1;
     const HWND_BOTTOM: isize = 1;
+    const GW_HWNDPREV: u32 = 3;
+    const GW_OWNER: u32 = 4;
+    const OFFSCREEN_MINIMIZED_COORD: i32 = -30_000;
 
     const SW_SHOWNOACTIVATE: i32 = 4;
     const SW_HIDE: i32 = 0;
@@ -66,7 +76,6 @@ pub(crate) mod desktop_pin {
     const WM_WINDOWPOSCHANGING: u32 = 0x0046;
     const WM_SIZE: u32 = 0x0005;
     const SIZE_MINIMIZED: usize = 1;
-    const SW_RESTORE: i32 = 9;
 
     const SUBCLASS_ID: usize = 0x464C5459; // 'FLTY'
 
@@ -130,6 +139,7 @@ pub(crate) mod desktop_pin {
             lpszWindow: *const u16,
         ) -> isize;
         pub fn GetShellWindow() -> isize;
+        pub fn GetWindow(hWnd: isize, uCmd: u32) -> isize;
         pub fn GetWindowLongPtrW(hWnd: isize, nIndex: i32) -> isize;
         pub fn SetWindowLongPtrW(hWnd: isize, nIndex: i32, dwNewLong: isize) -> isize;
         pub fn SetWindowPos(
@@ -404,6 +414,270 @@ pub(crate) mod desktop_pin {
         progman
     }
 
+    fn find_desktop_host_hwnd() -> isize {
+        let progman_cls = to_wide("Progman");
+        let defview_cls = to_wide("SHELLDLL_DefView");
+        let workerw_cls = to_wide("WorkerW");
+
+        // 1. Progman hosts SHELLDLL_DefView directly on Win 11 24H2+, etc.
+        let progman = unsafe { FindWindowW(progman_cls.as_ptr(), std::ptr::null()) };
+        if progman != 0 {
+            let defview =
+                unsafe { FindWindowExW(progman, 0, defview_cls.as_ptr(), std::ptr::null()) };
+            if defview != 0 {
+                return progman;
+            }
+        }
+
+        // 2. Top-level WorkerW hosts SHELLDLL_DefView on Win 10 / earlier Win 11.
+        let mut workerw = unsafe { FindWindowExW(0, 0, workerw_cls.as_ptr(), std::ptr::null()) };
+        while workerw != 0 {
+            let defview =
+                unsafe { FindWindowExW(workerw, 0, defview_cls.as_ptr(), std::ptr::null()) };
+            if defview != 0 {
+                return workerw;
+            }
+            workerw = unsafe { FindWindowExW(0, workerw, workerw_cls.as_ptr(), std::ptr::null()) };
+        }
+
+        // 3. Fallback to GetShellWindow() or Progman.
+        let shell = unsafe { GetShellWindow() };
+        if shell != 0 {
+            return shell;
+        }
+        progman
+    }
+
+    #[cfg(test)]
+    pub fn get_desktop_host_hwnd() -> isize {
+        ensure_input_desktop();
+        find_desktop_host_hwnd()
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) struct ZOrderEntry {
+        pub hwnd: isize,
+        pub visible: bool,
+        pub topmost: bool,
+        pub skip: bool,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum AnchorStep {
+        Continue,
+        AnchorAfter(isize),
+    }
+
+    fn step_anchor_above_host(entry: ZOrderEntry) -> AnchorStep {
+        if entry.skip {
+            return AnchorStep::Continue;
+        }
+        if entry.topmost {
+            // Reached the topmost band above the desktop host (empty desktop or Show Desktop
+            // / RaiseDesktop raised the host right below topmost). Anchoring at HWND_TOP places
+            // the overlay at the top of the non-topmost band: below topmost windows and strictly
+            // above the desktop host.
+            return AnchorStep::AnchorAfter(HWND_TOP);
+        }
+        if entry.visible {
+            return AnchorStep::AnchorAfter(entry.hwnd);
+        }
+        AnchorStep::Continue
+    }
+
+    #[cfg(test)]
+    pub(crate) fn choose_anchor_above_host(
+        _self_hwnd: isize,
+        host_hwnd: isize,
+        entries_above_host_closest_first: &[ZOrderEntry],
+    ) -> isize {
+        if host_hwnd == 0 {
+            return HWND_BOTTOM;
+        }
+        for &entry in entries_above_host_closest_first {
+            if let AnchorStep::AnchorAfter(after) = step_anchor_above_host(entry) {
+                return after;
+            }
+        }
+        HWND_TOP
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum ReanchorStep {
+        Continue,
+        InBand,
+        NeedsReanchor,
+    }
+
+    fn step_reanchor_check(self_hwnd: isize, entry: ZOrderEntry) -> ReanchorStep {
+        if entry.hwnd == self_hwnd {
+            return ReanchorStep::InBand;
+        }
+        if entry.skip {
+            return ReanchorStep::Continue;
+        }
+        if entry.topmost || entry.visible {
+            return ReanchorStep::NeedsReanchor;
+        }
+        ReanchorStep::Continue
+    }
+
+    #[cfg(test)]
+    pub(crate) fn needs_reanchor_above_host(
+        self_hwnd: isize,
+        host_hwnd: isize,
+        entries_above_host_closest_first: &[ZOrderEntry],
+    ) -> bool {
+        if self_hwnd == 0 || host_hwnd == 0 {
+            return false;
+        }
+        for &entry in entries_above_host_closest_first {
+            match step_reanchor_check(self_hwnd, entry) {
+                ReanchorStep::Continue => continue,
+                ReanchorStep::InBand => return false,
+                ReanchorStep::NeedsReanchor => return true,
+            }
+        }
+        true
+    }
+
+    /// Re-anchor a visible bottom overlay only if it has drifted out of the
+    /// bottom band (either dropped behind the desktop host or above a visible
+    /// ordinary app). Zero-cost no-op when already in band.
+    pub fn ensure_anchored_above_desktop_host(hwnd: isize) {
+        if hwnd == 0 || is_presence_hidden(hwnd) || unsafe { IsWindowVisible(hwnd) == 0 } {
+            return;
+        }
+        let host = find_desktop_host_hwnd();
+        if host == 0 {
+            return;
+        }
+        let mut prev = unsafe { GetWindow(host, GW_HWNDPREV) };
+        for _ in 0..2000 {
+            if prev == 0 {
+                break;
+            }
+            let entry = if prev == hwnd {
+                ZOrderEntry {
+                    hwnd: prev,
+                    visible: true,
+                    topmost: false,
+                    skip: false,
+                }
+            } else {
+                let skip = is_owned_by(prev, hwnd)
+                    || is_owned_by(prev, host)
+                    || is_other_bottom_overlay(prev, hwnd);
+                if skip {
+                    ZOrderEntry {
+                        hwnd: prev,
+                        visible: false,
+                        topmost: false,
+                        skip: true,
+                    }
+                } else {
+                    let ex_style = unsafe { GetWindowLongPtrW(prev, GWL_EXSTYLE) };
+                    let visible = unsafe { IsWindowVisible(prev) != 0 };
+                    ZOrderEntry {
+                        hwnd: prev,
+                        visible,
+                        topmost: (ex_style & WS_EX_TOPMOST) != 0,
+                        skip: false,
+                    }
+                }
+            };
+            match step_reanchor_check(hwnd, entry) {
+                ReanchorStep::Continue => {}
+                ReanchorStep::InBand => return,
+                ReanchorStep::NeedsReanchor => {
+                    lower_to_bottom(hwnd);
+                    return;
+                }
+            }
+            prev = unsafe { GetWindow(prev, GW_HWNDPREV) };
+        }
+        lower_to_bottom(hwnd);
+    }
+
+    pub(crate) fn strip_overlay_frame_styles(style: isize) -> isize {
+        style
+            & !(WS_CAPTION
+                | WS_THICKFRAME
+                | WS_BORDER
+                | WS_DLGFRAME
+                | WS_SYSMENU
+                | WS_MINIMIZEBOX
+                | WS_MAXIMIZEBOX)
+    }
+
+    fn is_owned_by(hwnd: isize, root: isize) -> bool {
+        if hwnd == 0 || root == 0 {
+            return false;
+        }
+        let mut cur = hwnd;
+        for _ in 0..8 {
+            cur = unsafe { GetWindow(cur, GW_OWNER) };
+            if cur == 0 {
+                return false;
+            }
+            if cur == root {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn is_other_bottom_overlay(hwnd: isize, self_hwnd: isize) -> bool {
+        if hwnd == 0 || hwnd == self_hwnd {
+            return false;
+        }
+        let Ok(guard) = OVERLAY_HWNDS.try_read() else {
+            return false;
+        };
+        guard
+            .iter()
+            .any(|(label, h)| *h == hwnd && crate::is_desktop_overlay_label(label))
+    }
+
+    fn insert_after_above_desktop_host(self_hwnd: isize) -> isize {
+        let host = find_desktop_host_hwnd();
+        if host == 0 {
+            return HWND_BOTTOM;
+        }
+        let mut prev = unsafe { GetWindow(host, GW_HWNDPREV) };
+        for _ in 0..2000 {
+            if prev == 0 {
+                break;
+            }
+            let skip = prev == self_hwnd
+                || is_owned_by(prev, self_hwnd)
+                || is_owned_by(prev, host)
+                || is_other_bottom_overlay(prev, self_hwnd);
+            let entry = if skip {
+                ZOrderEntry {
+                    hwnd: prev,
+                    visible: false,
+                    topmost: false,
+                    skip: true,
+                }
+            } else {
+                let ex_style = unsafe { GetWindowLongPtrW(prev, GWL_EXSTYLE) };
+                let visible = unsafe { IsWindowVisible(prev) != 0 };
+                ZOrderEntry {
+                    hwnd: prev,
+                    visible,
+                    topmost: (ex_style & WS_EX_TOPMOST) != 0,
+                    skip: false,
+                }
+            };
+            if let AnchorStep::AnchorAfter(after) = step_anchor_above_host(entry) {
+                return after;
+            }
+            prev = unsafe { GetWindow(prev, GW_HWNDPREV) };
+        }
+        HWND_TOP
+    }
+
     /// `ref_data` for windows the desktop-layer policy applies to. Ordinary
     /// windows get `0` and the policy leaves them alone.
     const DESKTOP_LAYER_REF: usize = 1;
@@ -438,17 +712,18 @@ pub(crate) mod desktop_pin {
             }
         }
 
-        // Every z-order change for the bottom overlay is forced to the bottom
-        // here. Windows can raise an activated window after WM_ACTIVATE has been
-        // handled, so lowering only in that message is not enough; this is the
-        // one place every raise passes through. Clearing SWP_NOZORDER also
-        // repairs a window that is already out of the band.
+        // Every z-order change for the bottom overlay is anchored strictly above
+        // the top-level desktop host (Progman / WorkerW) and below any visible
+        // ordinary window. Bare HWND_BOTTOM drops the overlay behind Progman on
+        // Windows 11 and fights RaiseDesktop during Show Desktop. Clearing
+        // SWP_NOZORDER also repairs a window that is already out of band.
         if ref_data == BOTTOM_OVERLAY_REF && msg == WM_WINDOWPOSCHANGING && lparam != 0 {
             let wp = &mut *(lparam as *mut WINDOWPOS);
-            // The bottom overlay is the one window that must never be raised
-            // above an ordinary window, not even briefly while active.
-            wp.hwnd_insert_after = HWND_BOTTOM;
-            wp.flags &= !SWP_NOZORDER;
+            let hiding_for_presence = (wp.flags & SWP_HIDEWINDOW) != 0 && is_presence_hidden(hwnd);
+            if !hiding_for_presence {
+                wp.hwnd_insert_after = insert_after_above_desktop_host(hwnd);
+                wp.flags &= !SWP_NOZORDER;
+            }
         }
         // A click on the bottom layer activates it, and Windows raises an
         // activated window. Lower it now, and post one more for the raise that
@@ -518,17 +793,27 @@ pub(crate) mod desktop_pin {
             {
                 set_presence_hidden(hwnd, false);
             }
-            // Strip SWP_HIDEWINDOW when Windows tries to hide windows on Win+D / Show Desktop,
-            // EXCEPT when presence intentionally hid the window for a fullscreen app.
+            // Strip SWP_HIDEWINDOW and minimize-to-offscreen moves when Windows tries
+            // to hide/minimize windows on Win+D / Show Desktop, EXCEPT when presence
+            // intentionally hid the window for a fullscreen app.
             if msg == WM_WINDOWPOSCHANGING && lparam != 0 && !is_presence_hidden(hwnd) {
                 let wp = &mut *(lparam as *mut WINDOWPOS);
                 if (wp.flags & SWP_HIDEWINDOW) != 0 {
                     wp.flags &= !SWP_HIDEWINDOW;
                 }
+                if (wp.flags & SWP_NOMOVE) == 0
+                    && (wp.x <= OFFSCREEN_MINIMIZED_COORD || wp.y <= OFFSCREEN_MINIMIZED_COORD)
+                {
+                    wp.flags |= SWP_NOMOVE;
+                }
             }
-            // If window receives SIZE_MINIMIZED, restore it
+            // If window receives SIZE_MINIMIZED, restore without stealing focus or
+            // dropping behind Progman.
             if msg == WM_SIZE && wparam == SIZE_MINIMIZED {
-                ShowWindow(hwnd, SW_RESTORE);
+                ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                if ref_data == BOTTOM_OVERLAY_REF {
+                    lower_to_bottom(hwnd);
+                }
                 return 0;
             }
         }
@@ -739,22 +1024,25 @@ pub(crate) mod desktop_pin {
         }
     }
 
-    /// Put a bottom-layer overlay at the bottom of the normal band: above the
-    /// desktop, below every ordinary window.
+    /// Put a bottom-layer overlay at the bottom of the normal band: strictly
+    /// above the top-level desktop host (Progman / WorkerW) and strictly below
+    /// every visible ordinary window.
     ///
-    /// `HWND_BOTTOM` also clears a topmost flag, so one call is enough. Asking
-    /// for `HWND_NOTOPMOST` first would raise the window above every ordinary
-    /// window before the second call puts it back — a visible flash, and a
-    /// window for the activation raise to leave it there.
-    /// `SWP_NOACTIVATE` keeps the user's focus and typing where they were.
+    /// Anchoring immediately above the desktop host rather than passing bare
+    /// `HWND_BOTTOM` keeps the overlay in front of the desktop wallpaper in both
+    /// normal mode and Show Desktop (`RaiseDesktop`). When no visible
+    /// non-topmost window sits above the host (empty desktop or Show Desktop),
+    /// `HWND_TOP` places the non-topmost overlay at the top of the non-topmost
+    /// band. `SWP_NOACTIVATE` keeps the user's focus and typing where they were.
     pub fn lower_to_bottom(hwnd: isize) {
         if hwnd == 0 {
             return;
         }
         unsafe {
+            let after = insert_after_above_desktop_host(hwnd);
             SetWindowPos(
                 hwnd,
-                HWND_BOTTOM,
+                after,
                 0,
                 0,
                 0,
@@ -833,13 +1121,10 @@ pub(crate) mod desktop_pin {
             let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex & !WS_EX_TRANSPARENT);
 
-            // Strip caption / thickframe / border styles to eliminate non-client frame
+            // Strip frame/caption/minimize styles so overlays have no non-client frame and
+            // do not match shell MinimizeAll heuristics.
             let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
-            SetWindowLongPtrW(
-                hwnd,
-                GWL_STYLE,
-                style & !(WS_CAPTION | WS_THICKFRAME | WS_BORDER | WS_DLGFRAME),
-            );
+            SetWindowLongPtrW(hwnd, GWL_STYLE, strip_overlay_frame_styles(style));
 
             // Disable DWM non-client rendering policy (no caption, frame, or drop shadows)
             let policy: u32 = DWMNCRP_DISABLED;
@@ -873,6 +1158,232 @@ pub(crate) mod desktop_pin {
         }
         if crate::is_desktop_overlay_label(label) {
             lower_to_bottom(hwnd);
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        const WS_VISIBLE: isize = 0x10000000;
+        const WS_CLIPSIBLINGS: isize = 0x04000000;
+
+        #[test]
+        fn anchors_below_lowest_visible_normal_app_and_above_progman() {
+            let entries = [
+                ZOrderEntry {
+                    hwnd: 101,
+                    visible: false,
+                    topmost: false,
+                    skip: false,
+                },
+                ZOrderEntry {
+                    hwnd: 102,
+                    visible: true,
+                    topmost: false,
+                    skip: false,
+                },
+                ZOrderEntry {
+                    hwnd: 103,
+                    visible: true,
+                    topmost: false,
+                    skip: false,
+                },
+            ];
+            assert_eq!(choose_anchor_above_host(50, 999, &entries), 102);
+        }
+
+        #[test]
+        fn skips_self_owned_ime_and_host_ime_and_other_bottom_overlays() {
+            let entries = [
+                ZOrderEntry {
+                    hwnd: 50,
+                    visible: true,
+                    topmost: false,
+                    skip: true,
+                },
+                ZOrderEntry {
+                    hwnd: 51,
+                    visible: false,
+                    topmost: false,
+                    skip: true,
+                },
+                ZOrderEntry {
+                    hwnd: 52,
+                    visible: true,
+                    topmost: false,
+                    skip: true,
+                },
+                ZOrderEntry {
+                    hwnd: 201,
+                    visible: true,
+                    topmost: false,
+                    skip: false,
+                },
+            ];
+            assert_eq!(choose_anchor_above_host(50, 999, &entries), 201);
+        }
+
+        #[test]
+        fn show_desktop_raised_progman_anchors_at_top_of_normal_band() {
+            let entries = [
+                ZOrderEntry {
+                    hwnd: 301,
+                    visible: false,
+                    topmost: false,
+                    skip: true,
+                },
+                ZOrderEntry {
+                    hwnd: 302,
+                    visible: true,
+                    topmost: true,
+                    skip: false,
+                },
+            ];
+            assert_eq!(choose_anchor_above_host(50, 999, &entries), HWND_TOP);
+        }
+
+        #[test]
+        fn empty_desktop_with_only_hidden_windows_anchors_at_top_of_normal_band() {
+            let entries = [
+                ZOrderEntry {
+                    hwnd: 401,
+                    visible: false,
+                    topmost: false,
+                    skip: false,
+                },
+                ZOrderEntry {
+                    hwnd: 402,
+                    visible: false,
+                    topmost: false,
+                    skip: false,
+                },
+            ];
+            assert_eq!(choose_anchor_above_host(50, 999, &entries), HWND_TOP);
+        }
+
+        #[test]
+        fn headless_missing_host_falls_back_to_hwnd_bottom() {
+            assert_eq!(choose_anchor_above_host(50, 0, &[]), HWND_BOTTOM);
+        }
+
+        #[test]
+        fn strip_overlay_frame_styles_removes_minimize_maximize_and_caption_bits() {
+            let original = WS_VISIBLE
+                | WS_CLIPSIBLINGS
+                | WS_CAPTION
+                | WS_THICKFRAME
+                | WS_BORDER
+                | WS_DLGFRAME
+                | WS_SYSMENU
+                | WS_MINIMIZEBOX
+                | WS_MAXIMIZEBOX;
+            let stripped = strip_overlay_frame_styles(original);
+            assert_eq!(stripped, WS_VISIBLE | WS_CLIPSIBLINGS);
+        }
+
+        #[test]
+        fn desktop_host_handle_is_top_level_when_shell_exists() {
+            let shell = get_desktop_shell_hwnd();
+            if shell == 0 {
+                return;
+            }
+            let host = get_desktop_host_hwnd();
+            assert_ne!(host, 0, "top-level desktop host HWND should exist");
+            let style = unsafe { GetWindowLongPtrW(host, GWL_STYLE) };
+            assert_eq!(
+                style & WS_CHILD,
+                0,
+                "desktop host must be top-level, not WS_CHILD"
+            );
+        }
+
+        #[test]
+        fn reanchor_not_needed_when_immediately_above_host_below_apps() {
+            let entries = [
+                ZOrderEntry {
+                    hwnd: 51,
+                    visible: false,
+                    topmost: false,
+                    skip: true,
+                },
+                ZOrderEntry {
+                    hwnd: 50,
+                    visible: true,
+                    topmost: false,
+                    skip: false,
+                },
+                ZOrderEntry {
+                    hwnd: 201,
+                    visible: true,
+                    topmost: false,
+                    skip: false,
+                },
+            ];
+            assert!(!needs_reanchor_above_host(50, 999, &entries));
+        }
+
+        #[test]
+        fn reanchor_not_needed_when_above_raised_host_below_topmost() {
+            let entries = [
+                ZOrderEntry {
+                    hwnd: 50,
+                    visible: true,
+                    topmost: false,
+                    skip: false,
+                },
+                ZOrderEntry {
+                    hwnd: 302,
+                    visible: true,
+                    topmost: true,
+                    skip: false,
+                },
+            ];
+            assert!(!needs_reanchor_above_host(50, 999, &entries));
+        }
+
+        #[test]
+        fn reanchor_needed_when_normal_app_sits_between_host_and_overlay() {
+            let entries = [
+                ZOrderEntry {
+                    hwnd: 201,
+                    visible: true,
+                    topmost: false,
+                    skip: false,
+                },
+                ZOrderEntry {
+                    hwnd: 50,
+                    visible: true,
+                    topmost: false,
+                    skip: false,
+                },
+            ];
+            assert!(needs_reanchor_above_host(50, 999, &entries));
+        }
+
+        #[test]
+        fn reanchor_needed_when_overlay_dropped_behind_host() {
+            assert!(needs_reanchor_above_host(
+                50,
+                999,
+                &[ZOrderEntry {
+                    hwnd: 201,
+                    visible: true,
+                    topmost: false,
+                    skip: false,
+                }]
+            ));
+            assert!(needs_reanchor_above_host(
+                50,
+                999,
+                &[ZOrderEntry {
+                    hwnd: 302,
+                    visible: true,
+                    topmost: true,
+                    skip: false,
+                }]
+            ));
+            assert!(needs_reanchor_above_host(50, 999, &[]));
         }
     }
 }

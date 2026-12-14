@@ -63,6 +63,11 @@ name: nightly
 #   verify:stranded    (verify/stranded.mjs)    the app and a panel floatie (sysmon, clock, note or
 #                                                 visualizer) to strand and bring back.
 #   verify:panel-drag  (verify/panel-drag.mjs)  the app and a panel floatie to drag.
+#   verify:show-desktop (verify/show-desktop.mjs) launches an isolated fixture, opens a folder
+#                                                 widget, and checks two-sided Win32 Z-order and
+#                                                 hit-testing across ToggleDesktop, MinimizeAll,
+#                                                 and Win+D. Exits 2 if an app holds port 9222 or
+#                                                 no Windows desktop host exists.
 #
 # A hosted `windows-latest` runner has no desktop to put an app on: no shell, no second screen,
 # an empty store, no floaties anywhere — which is exactly why `ci.yml` keeps `verify:app` out of
@@ -361,8 +366,9 @@ jobs:
           run_probe verify:drag        "the running app and two screens"
           run_probe verify:presence    "the running app, two screens and a free desktop"
           run_probe verify:redo        "the running app and a file floatie to merge"
-          run_probe verify:stranded    "the running app and a panel floatie to strand"
-          run_probe verify:panel-drag  "the running app and a panel floatie to drag"
+          run_probe verify:stranded     "the running app and a panel floatie to strand"
+          run_probe verify:panel-drag   "the running app and a panel floatie to drag"
+          run_probe verify:show-desktop "isolated fixture, free desktop and Windows shell"
 
           echo "probes: $pass passed, $skip skipped, $fail failed (app on port 9222: $([ "$app_up" = 1 ] && echo yes || echo no))" >> "$GITHUB_STEP_SUMMARY"
 

@@ -215,6 +215,7 @@ pub fn run() {
         .manage(focus::new_state())
         .setup(|app| {
             let _ = SHARED_APP.set(app.handle().clone());
+            init_dev_server_port(app.handle());
             // Icons are files (`<app data>/icons/<hash>.png`) that records point
             // at with an asset url. Install the folder here, before any resolver
             // runs: the resolver works on threads that have no AppHandle.
@@ -425,13 +426,13 @@ pub fn run() {
                     let data = serde_json::json!({ "name": a.name, "target": a.path });
                     let x = 180 + (i as i32 * 220);
                     if let Ok(rec) =
-                        create_record_with(&handle, "app", data, Some((x, 30)))
+                        seed_record_in_store(&handle, "app", data, Some((x, 30)))
                     {
                         log_line(&handle, &format!("demo floated {}", rec.id));
                     }
                 }
                 // also a clock for the visual check
-                create_record(&handle, "clock").ok();
+                seed_record_in_store(&handle, "clock", plugins::default_data("clock"), None).ok();
             }
 
             // A display that went away while floaty was not running leaves records at
@@ -439,18 +440,19 @@ pub fn run() {
             // ever move them: bring them home before they are mounted.
             rehome_stranded(&handle, "startup");
 
-            // spawn restored widgets, or a welcome note on first run
+            // Seed restored widgets (or a welcome note on first run) BEFORE spawning
+            // overlays so desktop-overlay mounts them once without spawning a duplicate
+            // standalone widget-* window.
             let ids: Vec<WidgetRecord> = store::with(&handle, |s| s.iter().cloned().collect());
             if ids.is_empty() {
-                if let Ok(rec) = create_record(&handle, "note") {
-                    store::with(&handle, |s| {
-                        s.edit(&rec.id, |r| {
-                            r.data = serde_json::json!({
-                                "text": "welcome to floaty!\n\n- drag me by the top bar\n- right-click the tray icon for more\n- i live on your desktop now"
-                            });
-                        });
-                    });
-                }
+                let _ = seed_record_in_store(
+                    &handle,
+                    "note",
+                    serde_json::json!({
+                        "text": "welcome to floaty!\n\n- drag me by the top bar\n- right-click the tray icon for more\n- i live on your desktop now"
+                    }),
+                    None,
+                );
             }
             // Before the overlay asks for its manifest: it reads the approval state
             // out of the settings, and a plugin that was already here must read as

@@ -420,17 +420,41 @@ pub(crate) fn spawn_top_overlay(app: &AppHandle, index: usize) -> tauri::Result<
     Ok(())
 }
 
+static DEV_SERVER_PORT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(1420);
+
+/// Record the active debug dev server port from the resolved Tauri config so fixture probes
+/// running on an alternate port (e.g. `1421+`) are permitted in debug builds while release
+/// builds continue allowing only bundled `tauri.localhost` pages.
+pub(crate) fn init_dev_server_port(app: &AppHandle) {
+    if let Some(port) = app
+        .config()
+        .build
+        .dev_url
+        .as_ref()
+        .and_then(|url| url.port_or_known_default())
+    {
+        DEV_SERVER_PORT.store(port, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+fn is_app_url_for_port(url: &tauri::Url, dev_port: u16) -> bool {
+    match url.host_str() {
+        Some("tauri.localhost") => matches!(url.scheme(), "http" | "https"),
+        Some("localhost") => {
+            cfg!(debug_assertions) && url.scheme() == "http" && url.port() == Some(dev_port)
+        }
+        _ => false,
+    }
+}
+
 /// Whether a window may go to `url`: the app's own pages, and nothing else. Anything else is a
 /// way out of the app that CSP does not close, so it is refused. The dev server counts only in
 /// a debug build.
 pub(crate) fn is_app_url(url: &tauri::Url) -> bool {
-    match url.host_str() {
-        Some("tauri.localhost") => matches!(url.scheme(), "http" | "https"),
-        Some("localhost") => {
-            cfg!(debug_assertions) && url.scheme() == "http" && url.port() == Some(1420)
-        }
-        _ => false,
-    }
+    is_app_url_for_port(
+        url,
+        DEV_SERVER_PORT.load(std::sync::atomic::Ordering::Relaxed),
+    )
 }
 
 /// The hidden manager window. It is built here rather than in `tauri.conf.json` so that the
@@ -473,6 +497,12 @@ mod navigation_tests {
             is_app_url(&url("http://localhost:1420/")),
             cfg!(debug_assertions)
         );
+        assert_eq!(
+            is_app_url_for_port(&url("http://localhost:1421/"), 1421),
+            cfg!(debug_assertions)
+        );
+        assert!(!is_app_url_for_port(&url("http://localhost:1421/"), 1420));
+        assert!(!is_app_url_for_port(&url("http://localhost:8080/"), 1421));
     }
 }
 
@@ -649,7 +679,12 @@ pub(crate) fn hide_widget(app: &AppHandle, id: &str) {
     }
 }
 
-pub(crate) fn create_record_with(
+/// Seed a widget record into the store without calling `show_widget`.
+///
+/// Startup paths run before `spawn_overlay_windows`, when `is_overlay_running` is still false;
+/// seeding the store directly ensures overlays mount the record once instead of spawning an
+/// extra standalone `widget-*` window.
+pub(crate) fn seed_record_in_store(
     app: &AppHandle,
     kind: &str,
     data: serde_json::Value,
@@ -679,6 +714,16 @@ pub(crate) fn create_record_with(
         s.put(rec.clone());
         rec
     });
+    Ok(rec)
+}
+
+pub(crate) fn create_record_with(
+    app: &AppHandle,
+    kind: &str,
+    data: serde_json::Value,
+    at: Option<(i32, i32)>,
+) -> Result<WidgetRecord, String> {
+    let rec = seed_record_in_store(app, kind, data, at)?;
     show_widget(app, &rec);
     Ok(rec)
 }

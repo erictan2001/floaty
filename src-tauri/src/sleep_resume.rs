@@ -318,16 +318,16 @@ pub(crate) fn raise_top_layer(app: &AppHandle) {
     // one layer per screen: a pinned widget on the second screen needs its own window
     // in front, not the first screen's
     for (label, w) in app.webview_windows() {
-        if !is_top_overlay_label(&label) {
-            continue;
-        }
         // A layer presence hid for a fullscreen app stays hid: re-raising it on
         // a timer is what put floaty above the app the user is actually in.
-        if !w.is_visible().unwrap_or(true) {
+        if presence_rules::is_hidden(&label) || !w.is_visible().unwrap_or(true) {
             continue;
         }
-        if let Ok(hwnd) = w.hwnd() {
+        let Ok(hwnd) = w.hwnd() else { continue };
+        if is_top_overlay_label(&label) {
             desktop_pin::raise_above_everything(hwnd.0 as isize);
+        } else if is_desktop_overlay_label(&label) {
+            desktop_pin::ensure_anchored_above_desktop_host(hwnd.0 as isize);
         }
     }
 }
@@ -731,6 +731,9 @@ pub(crate) fn floaty_heartbeat(label: String, visibility: Option<String>, app: A
             if let Ok(hwnd) = w.hwnd() {
                 desktop_pin::install_subclass(hwnd.0 as isize, &label);
                 watch_display_state(hwnd.0 as isize);
+                if is_desktop_overlay_label(&label) && !presence_rules::is_hidden(&label) {
+                    desktop_pin::ensure_anchored_above_desktop_host(hwnd.0 as isize);
+                }
             }
         }
     }
