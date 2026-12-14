@@ -46,6 +46,8 @@ export interface PluginManifestEntry {
   api_version: number;
   /** The names of the sources the plugin declares. Their addresses stay in Rust. */
   sources: string[];
+  /** The names of the local loopback services the plugin declares. Their ports stay in Rust. */
+  local_services: string[];
   /**
    * Whether the user has approved this code. Built-ins always are. An installed
    * plugin is approved when it is installed from an archive, or from the Plugins

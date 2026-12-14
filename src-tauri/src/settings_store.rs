@@ -11,6 +11,45 @@ use tauri::{AppHandle, Emitter, Manager};
 static SETTINGS_READ_ONLY: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+pub(crate) const PLUGIN_TRUST_GRANT_VERSION: u32 = 1;
+
+/// Capability grant recorded when a user approves an installed plugin.
+///
+/// Trust covers the capabilities and author identity the user approved rather than
+/// breaking on every code edit or Floaty update; a re-prompt happens only when the
+/// plugin asks for new capabilities (sources, local services, desktop item access)
+/// or changes author.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct PluginTrustGrant {
+    /// Schema version (must equal `PLUGIN_TRUST_GRANT_VERSION`; intentionally no serde default so `{}` cannot fake a grant).
+    pub(crate) version: u32,
+    /// Trimmed author string from the approved manifest (empty if none declared).
+    #[serde(default)]
+    pub(crate) author: String,
+    /// Sorted, deduplicated external HTTPS `sources[].url` granted to this plugin.
+    #[serde(default)]
+    pub(crate) sources: Vec<String>,
+    /// Sorted, deduplicated loopback `localServices[].port` values granted to this plugin.
+    #[serde(default)]
+    pub(crate) local_services: Vec<u16>,
+    /// Whether `desktop_item` capability was granted.
+    #[serde(default)]
+    pub(crate) desktop_item: bool,
+    /// Informational SHA-256 snapshot of the folder at approval/last update (diagnostic only).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub(crate) fingerprint: String,
+}
+
+/// Stored trust record per installed plugin: either a v1 capability grant or a legacy
+/// fingerprint string written by Floaty <= 0.3.3.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub(crate) enum PluginTrustEntry {
+    Grant(PluginTrustGrant),
+    /// Legacy fingerprint string written by Floaty <= 0.3.3 (`"sha256:..."` or pre-SHA-256 FNV hex).
+    LegacyFingerprint(String),
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct FloatSettings {
     #[serde(default = "default_gravity")]
@@ -75,10 +114,10 @@ pub(crate) struct FloatSettings {
     /// How long "a while" is, in minutes. 0 means never.
     #[serde(default = "default_idle_minutes")]
     pub(crate) idle_minutes: u32,
-    /// Plugin id -> the fingerprint of the folder the user approved, for plugins
-    /// they installed themselves.
+    /// Plugin id -> capability grant (or legacy fingerprint string from Floaty <= 0.3.3)
+    /// for plugins installed by the user.
     #[serde(default)]
-    pub(crate) plugin_trust: std::collections::HashMap<String, String>,
+    pub(crate) plugin_trust: std::collections::HashMap<String, PluginTrustEntry>,
     /// True once pre-trust installed plugins have been migrated so newly dropped
     /// plugins cannot be silently auto-approved on subsequent launches.
     #[serde(default)]

@@ -98,19 +98,24 @@ Every section below documents an invariant where past changes entered a fix-then
 
 ## Plugins and Trust
 
-**Invariant:** Third-party plugins are validated in one backend validator (`plugins::read_plugin`), gated by folder fingerprint approval (`plugin_trust` + `native_confirm`), and kept in sync with the frontend built-in registry (`scripts/check-plugins.mjs`).
+**Invariant:** Third-party plugins are validated in one backend validator (`plugins::read_plugin`), gated by capability-grant approval (`plugin_trust` + `native_confirm`), and kept in sync with the frontend built-in registry (`scripts/check-plugins.mjs`). Once a plugin is approved, Floaty upgrades and same-privilege plugin updates (`sources`, `localServices`, `desktopItem`, `author`, non-downgrade) remain approved automatically; only unapproved drop-ins, symlinked trees, downgrades, or capability/author escalations prompt again.
 
 **Historical Failure Modes:**
 
 - Built-in kind IDs drifting between `src-tauri/src/plugins.rs` and `src/widgets/plugin.ts` silently broke mounting or palette creation at runtime.
 - Navigating overlay/widget WebViews to arbitrary URLs or opening popups bypassed local capability boundaries.
+- Changing `folder_fingerprint` framing across Floaty releases without upgrading stored `"sha256:"` approvals or pinning the hash format with golden vectors caused every already-approved plugin to ask for re-approval after updating Floaty.
+- Spawning overlay windows before `plugins::install_from` + `migrate_plugin_trust` raced startup manifest queries.
 
-**Owners:** `src-tauri/src/plugins.rs`, `src-tauri/src/plugin_install.rs`, `src-tauri/src/plugin_commands.rs`, `src/widgets/plugin.ts`, `src/widgets/pluginManifest.ts`, `scripts/check-plugins.mjs`.
+**Owners:** `src-tauri/src/plugins.rs`, `src-tauri/src/plugin_install.rs`, `src-tauri/src/plugin_commands.rs`, `src-tauri/src/settings_store.rs`, `src/widgets/plugin.ts`, `src/widgets/pluginManifest.ts`, `scripts/check-plugins.mjs`.
 
 **Forbidden Moves:**
 
 - Never alter built-in plugin IDs without updating both backend and frontend registries and passing `npm run check:plugins`.
-- Never bypass `native_confirm` or fingerprint verification for third-party plugin approval, source URLs, or local-service privileges.
+- Never bypass `native_confirm` for unapproved plugins, downgrades, capability escalations (`sources`, `localServices`, `desktopItem`), author changes, or symlinks in `folder_fingerprint`.
+- Never change `folder_fingerprint` encoding without breaking the golden-vector stability test intentionally and migrating existing `"sha256:"` approvals in `reconcile_plugin_trust`.
+- Never spawn overlay windows before `plugins::install_from` and `migrate_plugin_trust` finish.
+- Never auto-upgrade legacy non-`sha256:` (FNV-1a) entries without user confirmation.
 - Keep `is_app_url` resolving the configured debug `dev_url` port via `init_dev_server_port` rather than hardcoding `1420`, so fixture probes running on `1421+` work while release navigation guards stay strict.
 
 **Required Verification:** `npm run check:plugins`, `npm run check:examples`, `npm test`, `cargo test`.

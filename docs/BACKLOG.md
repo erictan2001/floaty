@@ -51,10 +51,6 @@ do it; it is a promise not to forget it. When something is fixed, delete the lin
   store can hand out a number the root scan already claimed (a `store::take_id` would close it); `store::is_dead`
   (`store.rs:71`) has its only caller outside the store (`commands.rs:67`), so the tombstone refusal can be
   forgotten; and `set_next` does not mark the store dirty, so `:1060-1078` carries a second, local dirty rule.
-- The approval rule is written once and read twice: `plugin_approved` (`plugin_commands.rs:83-92`) repeats the
-  `folder_fingerprint` + compare, and `floaty_install_plugin` (`:236`) records approvals through
-  `remember_approval` directly instead of `set_approval` (`:117-128`) — the commit called that the write path,
-  so either make it one or delete it.
 - Names left behind by the refactor: `floaty_dropped_inner` (`disk_drag.rs:381`) is the whole
   group/merge path now, not a drop.
 - `placement.clampTo` is the clamp, but appicon clamps flush to the edge while folder keeps 16px clear

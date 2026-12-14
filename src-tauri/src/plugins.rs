@@ -105,6 +105,7 @@ impl PluginDef {
             api_version: PLUGIN_API_VERSION,
             trusted: true,
             sources: Vec::new(),
+            local_services: Vec::new(),
         }
     }
 }
@@ -261,9 +262,10 @@ pub fn find(kind: &str) -> Option<&'static PluginDef> {
 ///
 /// Additive: 2 adds the notification, timer and event members to the widget api,
 /// and a manifest that says 1 still loads with exactly the old surface. 3 adds
-/// `api.source` and the `sources` a manifest declares; 4 adds `api.style`.
+/// `api.source` and the `sources` a manifest declares; 4 adds `api.style`; 5 adds
+/// `api.localService` and the `localServices` a manifest declares.
 /// Bumping this is how a *plugin* can tell which build it is running on.
-pub const PLUGIN_API_VERSION: u32 = 4;
+pub const PLUGIN_API_VERSION: u32 = 5;
 
 /// The oldest `apiVersion` still accepted.
 pub const PLUGIN_API_MIN: u32 = 1;
@@ -295,6 +297,19 @@ pub fn describe_source(source: &PluginSource) -> String {
     format!("{} (every {cadence})", source.url)
 }
 
+/// A loopback service on this machine (`127.0.0.1:<port>`) a plugin may contact, declared in
+/// its manifest. The page names it by `name` and never chooses the host or port.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginLocalService {
+    pub name: String,
+    pub port: u16,
+}
+
+/// One local service as a person reads it in an approval: its name and loopback origin.
+pub fn describe_local_service(service: &PluginLocalService) -> String {
+    format!("{} -> http://127.0.0.1:{}", service.name, service.port)
+}
+
 /// A plugin installed by the user: the same facts as a built-in, read from
 /// `<plugins dir>/<id>/plugin.json` at startup instead of compiled in. The
 /// JavaScript half sits next to it as an ES module the windows import.
@@ -319,6 +334,8 @@ pub struct InstalledPlugin {
     pub layout_priority: i32,
     /// The addresses this plugin may fetch (`sources` in plugin.json).
     pub sources: Vec<PluginSource>,
+    /// The loopback services on this machine this plugin may contact (`localServices` in plugin.json).
+    pub local_services: Vec<PluginLocalService>,
     /// Absolute path of the module the windows import.
     pub entry: std::path::PathBuf,
 }
@@ -436,6 +453,7 @@ pub fn manifest(disabled: &[String], approved: impl Fn(&str) -> bool) -> Vec<Plu
             api_version: p.api_version,
             trusted: approved(&p.id),
             sources: p.sources.iter().map(|s| s.name.clone()).collect(),
+            local_services: p.local_services.iter().map(|s| s.name.clone()).collect(),
         });
     }
     out
@@ -697,6 +715,7 @@ pub fn read_plugin(dir: &std::path::Path) -> Result<InstalledPlugin, String> {
 
     let desktop_item = parse_desktop_item(&json, &name)?;
     let sources = validate_sources(&json, api)?;
+    let local_services = validate_local_services(&json, api)?;
 
     Ok(InstalledPlugin {
         name,
@@ -734,6 +753,7 @@ pub fn read_plugin(dir: &std::path::Path) -> Result<InstalledPlugin, String> {
             .and_then(|v| v.as_i64())
             .unwrap_or(DEFAULT_LAYOUT_PRIORITY as i64) as i32,
         sources,
+        local_services,
         entry,
         id,
     })
@@ -741,6 +761,61 @@ pub fn read_plugin(dir: &std::path::Path) -> Result<InstalledPlugin, String> {
 
 /// The most sources one plugin may declare.
 const MAX_SOURCES: usize = 8;
+
+/// The most local loopback services one plugin may declare.
+const MAX_LOCAL_SERVICES: usize = 4;
+
+/// Read `localServices` from a manifest: named, fixed loopback ports on `127.0.0.1`.
+/// Fixed here so the page can name a service but never choose a host or port.
+fn validate_local_services(
+    json: &serde_json::Value,
+    api: u32,
+) -> Result<Vec<PluginLocalService>, String> {
+    let Some(raw) = json.get("localServices") else {
+        return Ok(Vec::new());
+    };
+    let list = raw.as_array().ok_or("localServices must be a list")?;
+    if list.is_empty() {
+        return Ok(Vec::new());
+    }
+    if api < 5 {
+        return Err("localServices needs \"apiVersion\": 5".into());
+    }
+    if list.len() > MAX_LOCAL_SERVICES {
+        return Err(format!(
+            "a plugin may declare at most {MAX_LOCAL_SERVICES} local services"
+        ));
+    }
+    let mut out: Vec<PluginLocalService> = Vec::new();
+    for entry in list {
+        let name = entry
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        if !valid_source_name(name) {
+            return Err(format!(
+                "local service name {name:?} must be 1 to 32 of a-z, 0-9, '-' or '_'"
+            ));
+        }
+        if out.iter().any(|s| s.name == name) {
+            return Err(format!("local service {name} is declared twice"));
+        }
+        let port = entry
+            .get("port")
+            .and_then(|v| v.as_u64())
+            .ok_or_else(|| format!("local service {name}: port must be a whole number"))?;
+        if !(1024..=65535).contains(&port) {
+            return Err(format!(
+                "local service {name}: port must be in 1024..=65535"
+            ));
+        }
+        out.push(PluginLocalService {
+            name: name.to_string(),
+            port: port as u16,
+        });
+    }
+    Ok(out)
+}
 
 /// Read `sources` from a manifest: named, fixed https addresses, each with how often it may
 /// be fetched. Fixed here, so the page can ask for a source by name but never choose where
@@ -994,6 +1069,8 @@ pub struct PluginInfo {
     pub trusted: bool,
     /// The names of the sources the plugin declares. The addresses stay in Rust.
     pub sources: Vec<String>,
+    /// The names of the local loopback services the plugin declares. Their ports stay in Rust.
+    pub local_services: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1163,6 +1240,7 @@ mod tests {
         assert_eq!(note["source"], "builtin");
         assert!(note["entry"].is_null());
         assert_eq!(note["sources"], serde_json::json!([]));
+        assert_eq!(note["local_services"], serde_json::json!([]));
     }
 
     // ---------- sources ----------
@@ -1246,6 +1324,113 @@ mod tests {
         assert!(validate_sources(&serde_json::json!({ "sources": nine }), 3)
             .unwrap_err()
             .contains("at most 8"));
+    }
+
+    // ---------- localServices ----------
+
+    #[test]
+    fn a_local_service_has_a_name_a_non_privileged_port_and_api_version_five() {
+        let manifest = |services: &str, api: u32| {
+            serde_json::json!({
+                "apiVersion": api,
+                "localServices": serde_json::from_str::<serde_json::Value>(services).unwrap()
+            })
+        };
+        let good = manifest(r#"[{"name":"automous","port":7432}]"#, 5);
+        let parsed = validate_local_services(&good, 5).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].name, "automous");
+        assert_eq!(parsed[0].port, 7432);
+        assert_eq!(
+            describe_local_service(&parsed[0]),
+            "automous -> http://127.0.0.1:7432"
+        );
+
+        // Edge ports 1024 and 65535 are allowed.
+        let bounds = manifest(
+            r#"[{"name":"lo","port":1024},{"name":"hi","port":65535}]"#,
+            5,
+        );
+        assert_eq!(validate_local_services(&bounds, 5).unwrap().len(), 2);
+
+        // Older apiVersions cannot declare localServices.
+        for old_api in 1..=4 {
+            let err = validate_local_services(
+                &manifest(r#"[{"name":"automous","port":7432}]"#, old_api),
+                old_api,
+            )
+            .unwrap_err();
+            assert!(err.contains("\"apiVersion\": 5"), "api {old_api}: {err}");
+        }
+        // An empty list uses nothing, so it asks nothing of the version.
+        assert!(validate_local_services(&manifest("[]", 4), 4)
+            .unwrap()
+            .is_empty());
+
+        for bad in [
+            r#"[{"name":"Automous","port":7432}]"#,
+            r#"[{"name":"","port":7432}]"#,
+            r#"[{"name":"this-name-is-way-too-long-over-32-chars","port":7432}]"#,
+            r#"[{"name":"bad name","port":7432}]"#,
+            r#"[{"name":"automous","port":0}]"#,
+            r#"[{"name":"automous","port":80}]"#,
+            r#"[{"name":"automous","port":1023}]"#,
+            r#"[{"name":"automous","port":65536}]"#,
+            r#"[{"name":"automous","port":-1}]"#,
+            r#"[{"name":"automous","port":7432.5}]"#,
+            r#"[{"name":"automous","port":"7432"}]"#,
+            r#"[{"name":"automous"}]"#,
+            r#"[{"name":"a","port":7432},{"name":"a","port":7433}]"#,
+        ] {
+            assert!(
+                validate_local_services(&manifest(bad, 5), 5).is_err(),
+                "{bad} should be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn a_plugin_declares_at_most_four_local_services() {
+        let entry = |i: usize| serde_json::json!({ "name": format!("svc{i}"), "port": 7000 + i });
+        let four: Vec<_> = (0..4).map(entry).collect();
+        let five: Vec<_> = (0..5).map(entry).collect();
+        assert_eq!(
+            validate_local_services(&serde_json::json!({ "localServices": four }), 5)
+                .unwrap()
+                .len(),
+            4
+        );
+        assert!(
+            validate_local_services(&serde_json::json!({ "localServices": five }), 5)
+                .unwrap_err()
+                .contains("at most 4")
+        );
+    }
+
+    #[test]
+    fn read_plugin_parses_local_services_on_api_v5() {
+        let raw = r#"{
+            "id": "local-demo",
+            "name": "Local Demo",
+            "apiVersion": 5,
+            "size": { "w": 320, "h": 240 },
+            "localServices": [{ "name": "automous", "port": 7432 }]
+        }"#;
+        let dir = fixture("local-v5", raw, Some("export default { mount() {} };"));
+        let plugin = read_plugin(&dir).unwrap();
+        assert_eq!(plugin.api_version, 5);
+        assert_eq!(
+            plugin.local_services,
+            vec![PluginLocalService {
+                name: "automous".into(),
+                port: 7432
+            }]
+        );
+
+        let v4 = raw.replace("\"apiVersion\": 5", "\"apiVersion\": 4");
+        let dir_v4 = fixture("local-v4", &v4, Some("export default { mount() {} };"));
+        let err = read_plugin(&dir_v4).unwrap_err();
+        assert!(err.contains("\"apiVersion\": 5"), "{err}");
     }
 
     // ---------- user-installed plugins ----------

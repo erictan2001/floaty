@@ -27,6 +27,7 @@ function entry(id: string, min: [number, number], max: [number, number]) {
     author: "",
     api_version: 2,
     sources: [],
+    local_services: [],
     trusted: true,
   };
 }

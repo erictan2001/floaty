@@ -169,6 +169,51 @@ export interface WidgetApi {
    * function that removes it early. `id` is the widget the styles belong to.
    */
   style: (id: string, css: string) => () => void;
+
+  // ---- apiVersion 5 ----
+  // Additive. Present only for an installed plugin that says 5 and declares `localServices`,
+  // bound to that plugin's own kind and declared loopback service names (`127.0.0.1:<port>`).
+
+  /**
+   * Client for one of the loopback-only `localServices` declared in `plugin.json`, by name.
+   * All traffic goes through Floaty's Rust loopback proxy without relaxing the webview CSP.
+   */
+  localService?: (name: string) => LocalServiceClient;
+}
+
+export interface LocalHttpRequestOptions {
+  method?: string;
+  headers?: Record<string, string>;
+  body?: string | Record<string, unknown>;
+}
+
+export interface LocalHttpResponse {
+  status: number;
+  ok: boolean;
+  headers: Record<string, string>;
+  body: string;
+  json: <T = unknown>() => T;
+}
+
+export interface LocalStreamEvent {
+  event: string;
+  data: string;
+  id?: string;
+}
+
+export interface LocalStreamOptions {
+  method?: string;
+  headers?: Record<string, string>;
+  body?: string | Record<string, unknown>;
+  onEvent: (ev: LocalStreamEvent) => void;
+  onError?: (err: string) => void;
+  onClose?: () => void;
+}
+
+export interface LocalServiceClient {
+  request: (path: string, opts?: LocalHttpRequestOptions) => Promise<LocalHttpResponse>;
+  stream: (widgetId: string, path: string, opts: LocalStreamOptions) => Promise<() => void>;
+  openInBrowser: (path?: string) => Promise<void>;
 }
 
 /** The events a plugin may listen for, and the app event each is forwarded from. */
@@ -183,11 +228,12 @@ const FORWARDED: Array<[PluginEventName, string]> = [
   ["display", "floaty-display-changed"],
 ];
 
-/** What a widget owns: its timers, who is listening to what, and the styles it added. */
+/** What a widget owns: its timers, who is listening to what, its styles, and stream cleanups. */
 interface Scope {
   timers: Set<number>;
   listeners: Map<PluginEventName, Set<(payload: unknown) => void>>;
   styles: Set<() => void>;
+  cleanups: Set<() => void>;
 }
 
 const scopes = new Map<string, Scope>();
@@ -214,7 +260,7 @@ function sessionFor(id: string) {
 function scopeOf(id: string): Scope {
   let scope = scopes.get(id);
   if (!scope) {
-    scope = { timers: new Set(), listeners: new Map(), styles: new Set() };
+    scope = { timers: new Set(), listeners: new Map(), styles: new Set(), cleanups: new Set() };
     scopes.set(id, scope);
   }
   return scope;
@@ -240,6 +286,7 @@ export function clearWidgetScope(id: string): void {
   if (!scope) return;
   for (const timer of scope.timers) window.clearInterval(timer);
   for (const remove of scope.styles) remove();
+  for (const cleanup of Array.from(scope.cleanups)) cleanup();
   scopes.delete(id);
 }
 
@@ -264,6 +311,223 @@ function ensureForwarded(name: PluginEventName): void {
       }
     }
   }).catch((e: unknown) => widgetApi.log(`[plugin] could not follow "${name}": ${String(e)}`));
+}
+
+interface RawLocalHttpResponse {
+  status: number;
+  headers: Record<string, string>;
+  body: string;
+}
+
+interface RawLocalStreamPayload {
+  streamId: string;
+  event?: string;
+  data?: string;
+  id?: string;
+  error?: string;
+  status?: number;
+  closed?: boolean;
+}
+
+interface LocalStreamEntry {
+  onEvent: (ev: LocalStreamEvent) => void;
+  onError?: (err: string) => void;
+  onClose?: () => void;
+  detachScope: () => void;
+}
+
+/** One global listener for `"floaty-local-stream"`, routing frames by `streamId`. */
+const localStreams = new Map<string, LocalStreamEntry>();
+const pendingStreamPayloads = new Map<string, RawLocalStreamPayload[]>();
+let inFlightStreamOpens = 0;
+let localStreamListening: Promise<void> | undefined;
+
+function dispatchLocalStreamPayload(payload: RawLocalStreamPayload): void {
+  const entry = localStreams.get(payload.streamId);
+  if (!entry) {
+    if (inFlightStreamOpens > 0) {
+      let queue = pendingStreamPayloads.get(payload.streamId);
+      if (!queue) {
+        queue = [];
+        pendingStreamPayloads.set(payload.streamId, queue);
+      }
+      queue.push(payload);
+    }
+    return;
+  }
+  if (payload.error !== undefined) {
+    localStreams.delete(payload.streamId);
+    entry.detachScope();
+    try {
+      entry.onError?.(payload.error);
+    } catch (err) {
+      widgetApi.log(`[plugin] a local stream error handler threw: ${String(err)}`);
+    }
+    return;
+  }
+  if (payload.closed) {
+    localStreams.delete(payload.streamId);
+    entry.detachScope();
+    try {
+      entry.onClose?.();
+    } catch (err) {
+      widgetApi.log(`[plugin] a local stream close handler threw: ${String(err)}`);
+    }
+    return;
+  }
+  try {
+    entry.onEvent({
+      event: payload.event ?? "message",
+      data: payload.data ?? "",
+      ...(payload.id !== undefined ? { id: payload.id } : {}),
+    });
+  } catch (err) {
+    widgetApi.log(`[plugin] a local stream event handler threw: ${String(err)}`);
+  }
+}
+
+function ensureLocalStreamListener(): Promise<void> {
+  localStreamListening ??= listen<RawLocalStreamPayload>("floaty-local-stream", (event) => {
+    const payload = event.payload;
+    if (!payload || typeof payload.streamId !== "string") return;
+    dispatchLocalStreamPayload(payload);
+  })
+    .then(() => undefined)
+    .catch((e: unknown) => {
+      localStreamListening = undefined;
+      widgetApi.log(`[plugin] could not follow local streams: ${String(e)}`);
+      throw e;
+    });
+  return localStreamListening;
+}
+
+function prepareLocalBody(
+  headers: Record<string, string> | undefined,
+  body: string | Record<string, unknown> | undefined,
+): { headers?: Record<string, string>; body?: string } {
+  if (body === undefined) {
+    return headers ? { headers: { ...headers } } : {};
+  }
+  if (typeof body === "string") {
+    return headers ? { headers: { ...headers }, body } : { body };
+  }
+  const nextHeaders: Record<string, string> = headers ? { ...headers } : {};
+  const hasContentType = Object.keys(nextHeaders).some((k) => k.toLowerCase() === "content-type");
+  if (!hasContentType) {
+    nextHeaders["content-type"] = "application/json";
+  }
+  return { headers: nextHeaders, body: JSON.stringify(body) };
+}
+
+function createLocalServiceClient(
+  kind: string,
+  service: string,
+  invokeScoped: typeof invoke,
+): LocalServiceClient {
+  return {
+    request: async (path, opts) => {
+      const prepared = prepareLocalBody(opts?.headers, opts?.body);
+      const raw = await invokeScoped<RawLocalHttpResponse>("floaty_local_request", {
+        kind,
+        service,
+        method: opts?.method ?? "GET",
+        path,
+        headers: prepared.headers,
+        body: prepared.body,
+      });
+      return {
+        status: raw.status,
+        ok: raw.status >= 200 && raw.status < 300,
+        headers: raw.headers,
+        body: raw.body,
+        json: <T = unknown>() => JSON.parse(raw.body) as T,
+      };
+    },
+    stream: async (widgetId, path, opts) => {
+      const scope = scopeOf(widgetId);
+      let closed = false;
+      let streamId: string | undefined;
+
+      const close = (): void => {
+        if (closed) return;
+        closed = true;
+        scope.cleanups.delete(close);
+        if (streamId !== undefined) {
+          const id = streamId;
+          streamId = undefined;
+          localStreams.delete(id);
+          pendingStreamPayloads.delete(id);
+          void Promise.resolve(invokeScoped("floaty_local_stream_close", { streamId: id })).catch(
+            () => undefined,
+          );
+        }
+      };
+
+      scope.cleanups.add(close);
+      try {
+        await ensureLocalStreamListener();
+      } catch (err) {
+        scope.cleanups.delete(close);
+        throw err;
+      }
+      if (closed) return close;
+
+      const prepared = prepareLocalBody(opts.headers, opts.body);
+      inFlightStreamOpens += 1;
+      let openedId: string;
+      try {
+        openedId = await invokeScoped<string>("floaty_local_stream_open", {
+          kind,
+          service,
+          method: opts.method,
+          path,
+          headers: prepared.headers,
+          body: prepared.body,
+        });
+      } catch (err) {
+        inFlightStreamOpens -= 1;
+        if (inFlightStreamOpens === 0) pendingStreamPayloads.clear();
+        scope.cleanups.delete(close);
+        throw err;
+      }
+
+      if (closed) {
+        inFlightStreamOpens -= 1;
+        pendingStreamPayloads.delete(openedId);
+        if (inFlightStreamOpens === 0) pendingStreamPayloads.clear();
+        void Promise.resolve(
+          invokeScoped("floaty_local_stream_close", { streamId: openedId }),
+        ).catch(() => undefined);
+        return close;
+      }
+
+      streamId = openedId;
+      localStreams.set(openedId, {
+        onEvent: opts.onEvent,
+        onError: opts.onError,
+        onClose: opts.onClose,
+        detachScope: () => {
+          closed = true;
+          streamId = undefined;
+          scope.cleanups.delete(close);
+        },
+      });
+      inFlightStreamOpens -= 1;
+
+      const buffered = pendingStreamPayloads.get(openedId);
+      pendingStreamPayloads.delete(openedId);
+      if (inFlightStreamOpens === 0) pendingStreamPayloads.clear();
+      if (buffered) {
+        for (const payload of buffered) {
+          dispatchLocalStreamPayload(payload);
+        }
+      }
+      return close;
+    },
+    openInBrowser: async (path?: string) => {
+      await invokeScoped("floaty_open_local_service", { kind, service, path });
+    },
+  };
 }
 
 export interface WidgetControlContext {
@@ -330,7 +594,7 @@ export interface FloatyPlugin {
  * `src-tauri/src/plugins.rs` — `scripts/check-plugins.mjs` reads both and fails
  * when they drift.
  */
-export const WIDGET_API_VERSION = 4;
+export const WIDGET_API_VERSION = 5;
 
 /** The api object handed to every `mount`. */
 export const widgetApi: WidgetApi = {
@@ -426,20 +690,32 @@ export const widgetApi: WidgetApi = {
 };
 
 /**
- * The surface a manifest that says `"apiVersion": 3` gets: this build's members,
- * labelled 3. `style` is apiVersion 4, so it refuses.
+ * The surface a manifest that says `"apiVersion": 4` gets: this build's members,
+ * labelled 4. `localService` is apiVersion 5, so it refuses.
  */
-const v3Api: WidgetApi = { ...widgetApi, apiVersion: 3, style: refuse("style", 4) };
+const v4Api: WidgetApi = { ...widgetApi, apiVersion: 4, localService: refuse("localService", 5) };
+
+/**
+ * The surface a manifest that says `"apiVersion": 3` gets: this build's members,
+ * labelled 3. `style` is apiVersion 4 and `localService` is 5, so both refuse.
+ */
+const v3Api: WidgetApi = {
+  ...widgetApi,
+  apiVersion: 3,
+  style: refuse("style", 4),
+  localService: refuse("localService", 5),
+};
 
 /**
  * The surface a manifest that says `"apiVersion": 2` gets: this build's members, labelled 2.
- * `source` is apiVersion 3 and `style` is 4, so both refuse.
+ * `source` is apiVersion 3, `style` is 4 and `localService` is 5.
  */
 const v2Api: WidgetApi = {
   ...widgetApi,
   apiVersion: 2,
   source: refuse("source", 3),
   style: refuse("style", 4),
+  localService: refuse("localService", 5),
 };
 
 /**
@@ -457,6 +733,7 @@ const legacyApi: WidgetApi = {
   on: refuse("on"),
   source: refuse("source", 3),
   style: refuse("style", 4),
+  localService: refuse("localService", 5),
 };
 
 function refuse(what: string, version = 2): (...args: unknown[]) => never {
@@ -500,6 +777,10 @@ export const ALLOWED_PLUGIN_COMMANDS: ReadonlySet<string> = new Set([
   "floaty_update_hit_rects",
   "floaty_heartbeat",
   "floaty_source",
+  "floaty_local_request",
+  "floaty_local_stream_open",
+  "floaty_local_stream_close",
+  "floaty_open_local_service",
 ]);
 
 /** Wrap an API surface with access controls for third-party plugins. */
@@ -528,15 +809,38 @@ export function createScopedPluginApi(kind: string, baseApi: WidgetApi): WidgetA
 export function pluginApi(kind: string): WidgetApi {
   const entry = installedEntries().find((candidate) => candidate.id === kind);
   const version = entry?.api_version ?? WIDGET_API_VERSION;
-  const base = version >= 4 ? widgetApi : version === 3 ? v3Api : version === 2 ? v2Api : legacyApi;
+  const base =
+    version >= 5
+      ? widgetApi
+      : version === 4
+        ? v4Api
+        : version === 3
+          ? v3Api
+          : version === 2
+            ? v2Api
+            : legacyApi;
   const isBuiltin = BUILTINS.some((p) => p.kind === kind);
   if (!isBuiltin) {
-    const scoped = createScopedPluginApi(kind, base);
+    let scoped = createScopedPluginApi(kind, base);
     // a source is named by the manifest, so the member exists only for a plugin that declares one
     if (version >= 3 && entry && entry.sources.length > 0) {
-      return {
+      const invokeScoped = scoped.invoke;
+      scoped = {
         ...scoped,
-        source: (name: string) => scoped.invoke<string>("floaty_source", { kind, name }),
+        source: (name: string) => invokeScoped<string>("floaty_source", { kind, name }),
+      };
+    }
+    if (version >= 5 && entry && entry.local_services.length > 0) {
+      const declared = entry.local_services;
+      const invokeScoped = scoped.invoke;
+      scoped = {
+        ...scoped,
+        localService: (name: string) => {
+          if (!declared.includes(name)) {
+            throw new Error(`${kind} declares no local service named "${name}" in plugin.json`);
+          }
+          return createLocalServiceClient(kind, name, invokeScoped);
+        },
       };
     }
     return scoped;

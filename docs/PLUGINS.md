@@ -124,7 +124,7 @@ Two files. No build step, no dependencies, no floaty source.
 | `name`               | yes      | Shown in the settings list.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
 | `description`        | no       | Shown under the name.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | `version`, `author`  | no       | Shown in the settings list.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
-| `apiVersion`         | yes      | `1`, `2`, `3` or `4` on this build. The format is additive: 2 adds `notify`, `every`, `after` and `on` to the widget api, 3 adds `api.source` and `sources`, and 4 adds `api.style` (see the sections below). A manifest that says an older number gets the surface it was written against, and everything else works unchanged. A number _newer_ than the build understands is refused, with the range it does speak.                                                                                                 |
+| `apiVersion`         | yes      | `1`, `2`, `3`, `4` or `5` on this build. The format is additive: 2 adds `notify`, `every`, `after` and `on` to the widget api, 3 adds `api.source` and `sources`, 4 adds `api.style`, and 5 adds `api.localService` and `localServices` (see the sections below). A manifest that says an older number gets the surface it was written against, and everything else works unchanged. A number _newer_ than the build understands is refused, with the range it does speak.                                             |
 | `entry`              | no       | Module file, default `index.js`. Must stay inside the plugin folder.                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | `size`               | yes      | Size a fresh widget gets, in logical pixels (60–4000).                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 | `resizable`          | no       | `true` lets the user drag a size grip; `false` pins it to `size`.                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
@@ -133,7 +133,8 @@ Two files. No build step, no dependencies, no floaty source.
 | `addLabel`           | no       | Button text in **+ New floatie** (`"+ countdown"`). Omit for no button.                                                                                                                                                                                                                                                                                                                                                                                                                                                |
 | `layoutPriority`     | no       | Where the desktop layout puts it, lower first. Built-ins: live2d 1, note 2, clock 3, visualizer/sysmon 5, icon grid 10.                                                                                                                                                                                                                                                                                                                                                                                                |
 | `desktopItem`        | no       | Only for a widget that stands for a real file: `{ "pathKey": "target", "noun": "… floatie", "group": false }` gives it the shell verbs and a Recycle Bin delete. Such items are mirrored from the root folder, so they follow the disk (see [the desktop as a mirror](#desktop-items)) — and group them and the real files move into a new folder in the root, an app getting a shortcut written instead of having its program moved. Label them with `api.displayName(name)` so a caption reads `Arc`, not `Arc.lnk`. |
-| `sources`            | no       | The addresses the plugin may read, for `api.source(name)`: a list of `{ "name", "url", "every" }`. `name` is 1–32 of `a-z`, `0-9`, `-` and `_`. `url` is an `https` address on a domain name (no IP address, no `localhost`, no port but 443, no user name, no fragment), 2048 characters at most. `every` is how often it may be fetched, in whole seconds (60–86400). At most 8, and only with `"apiVersion": 3`.                                                                                                    |
+| `sources`            | no       | The addresses the plugin may read, for `api.source(name)`: a list of `{ "name", "url", "every" }`. `name` is 1–32 of `a-z`, `0-9`, `-` and `_`. `url` is an `https` address on a domain name (no IP address, no `localhost`, no port but 443, no user name, no fragment), 2048 characters at most. `every` is how often it may be fetched, in whole seconds (60–86400). At most 8, and only with `"apiVersion": 3` or newer.                                                                                           |
+| `localServices`      | no       | Loopback-only (`127.0.0.1`) services on this machine for `api.localService(name)`: a list of `{ "name", "port" }`. `name` is 1–32 of `a-z`, `0-9`, `-` and `_` (unique within the plugin). `port` is a whole number in `1024–65535`. At most 4, and only with `"apiVersion": 5`. Shown in the native approval dialog before the plugin runs.                                                                                                                                                                           |
 
 ### `index.js`
 
@@ -292,20 +293,65 @@ Floaty also adopts `<style>` elements an older plugin appends to its own widget,
 installed plugin written before this version keeps looking right. New plugins should use
 `api.style`, which also updates cleanly when a widget is remounted.
 
+#### `apiVersion` 5
+
+A manifest that says `"apiVersion": 5` may declare `localServices` and receives
+`api.localService(name)` to talk to companion daemons on this machine without relaxing
+Floaty's webview CSP. Nothing from versions 1–4 changed shape.
+
+| Member                             | What it does                                                                                                                                                                                                               |
+| ---------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `api.localService(name)`           | Returns a client bound to a service declared in `plugin.json` under `localServices`. Throws if `name` was not declared or if `apiVersion < 5`.                                                                             |
+| `svc.request(path, opts?)`         | Sends a loopback HTTP request (`GET`, `POST`, `PUT`, `PATCH`, `DELETE`) to `http://127.0.0.1:<port><path>`. Objects passed as `body` are JSON-serialized automatically. Returns `{ status, ok, headers, body, json() }`.   |
+| `svc.stream(widgetId, path, opts)` | Opens an SSE stream (`GET` or `POST`) and delivers parsed frames to `opts.onEvent({ event, data, id? })`, errors to `opts.onError`, and EOF to `opts.onClose`. Returns a close function and also closes on widget unmount. |
+| `svc.openInBrowser(path?)`         | Opens `http://127.0.0.1:<port><path>` (default `/`) in the user's default browser via the shell's `open` verb.                                                                                                             |
+
+Every local service call is enforced by Rust on the same trust model as `sources`:
+
+- Only `http://127.0.0.1:<port>` for ports (`1024–65535`) declared in the approved manifest; the
+  approval and install dialogs list every declared local service explicitly.
+- No redirects and no system proxy (`no_proxy`), so a local service cannot bounce Floaty to
+  the LAN or internet.
+- Strict path validation (must start with `/`, max 2048 chars, no control characters, no `//`,
+  `\`, or `@` before `?`) and a safe header allowlist (`authorization`, `content-type`, `accept`,
+  `last-event-id`, `x-*`; `host` overrides are refused).
+- Request and response bodies are capped at 2 MiB (60 s timeout for `request`; no total timeout
+  for SSE streams, with 10 s connect timeout). Active SSE streams are cancelled automatically
+  when a widget unmounts or when the plugin is disabled, replaced, unapproved or removed.
+
+```json
+{
+  "apiVersion": 5,
+  "localServices": [{ "name": "automous", "port": 7432 }]
+}
+```
+
+```js
+async mount(root, id, api) {
+  const svc = api.localService("automous");
+  const res = await svc.request("/api/health");
+  const stop = await svc.stream(id, "/api/events", {
+    onEvent: (ev) => api.log(`${ev.event}: ${ev.data}`),
+  });
+  return stop; // optional: widget cleanup closes the Rust stream too
+}
+```
+
 #### The plugin API version
 
 `apiVersion` is a compatibility number, separate from floaty's own version: the app can
-be 0.3.2 while the plugin API is 4. It is `PLUGIN_API_VERSION` in
+be 0.3.3 while the plugin API is 5. It is `PLUGIN_API_VERSION` in
 `src-tauri/src/plugins.rs`, mirrored by `WIDGET_API_VERSION` in `src/widgets/plugin.ts`
 and kept in step by `scripts/check-plugins.mjs`.
 
 It changes only when the surface a plugin sees changes. A break needs three things, not
 one: the bump, a line in [CHANGELOG.md](../CHANGELOG.md), and a deprecation window of one
 release, during which a manifest carrying the old number still loads and is warned about
-rather than refused. Version 4 is the bump for `api.style`; version 3 was the bump for the
-`api.settings()` change in the changelog. Manifests that say 1, 2 or 3 still load with the
-surface they were written against, and the log flags each plugin written against an older
-number, so an old one is easy to find.
+rather than refused. Version 5 is the bump for `api.localService` and `localServices`;
+version 4 is the bump for `api.style`; version 3 was the bump for the `api.settings()`
+change in the changelog. Manifests that say 1, 2, 3 or 4 still load with the surface they
+were written against, and the log flags each plugin written against an older number, so an
+old one is easy to find.
 
 Style the widget yourself: size the container to `100%` and install its CSS with
 `api.style(id, css)`. A `<style>` element looks right in `tauri dev` but the installed

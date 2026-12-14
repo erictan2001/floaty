@@ -11,6 +11,11 @@ The plugin API version is a different number with a policy of its own — see
 
 ### Added
 
+- **Plugin API 5: `localServices` and `api.localService(name)`.** A plugin can declare up to
+  four loopback-only services (`127.0.0.1`, ports `1024–65535`) in `plugin.json`, disclosed in
+  the native approval and install dialogs. `api.localService(name)` exposes `request`,
+  widget-scoped SSE `stream` (`GET` and `POST`), and `openInBrowser` through Floaty's Rust
+  loopback proxy with no redirects, no system proxy, and zero CSP relaxation.
 - **Plugin API 4: `api.style(id, css)`.** Installs a widget's CSS as a constructed
   stylesheet, which works in the installed build where `style-src 'self'` refuses a
   `<style>` element created by a script. Plugins that append `<style>` are still supported:
@@ -35,6 +40,9 @@ The plugin API version is a different number with a policy of its own — see
 
 ### Changed
 
+- **Plugin API version 5.** This build's surface adds `api.localService` and manifest
+  `localServices`. Older members are unchanged, and manifests that say 1, 2, 3 or 4 still load
+  with the surface they were written against.
 - **Plugin API version 4.** This build's surface adds `api.style`. Version 3's `api.source`
   and the older members are unchanged, and manifests that say 1, 2 or 3 still load with
   the surface they were written against.
@@ -55,6 +63,10 @@ The plugin API version is a different number with a policy of its own — see
   Debug builds, `target\debug` binaries, and `FLOATY_DATA_DIR` launches leave
   `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Floaty` untouched, while release
   launches verify and repair stale or unquoted paths.
+- **Approved plugins survive Floaty updates and same-privilege plugin updates.** Upgrades
+  unchanged legacy `"sha256:"` approvals into versioned capability grants (`sources`,
+  `localServices`, `desktopItem`, `author`), runs plugin discovery and reconciliation before
+  spawning overlays, and only prompts again on new capabilities, author changes, or downgrades.
 - **Undo and redo reconcile the top overlay layer.** Undoing a scene apply that moved a
   floatie between the desktop layer and the always-on-top layer now rebuilds the right
   window; before, the wrong overlay window persisted.

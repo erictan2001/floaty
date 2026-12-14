@@ -40,7 +40,7 @@ static SCRATCH_SEQ: AtomicU64 = AtomicU64::new(1);
 /// folder's contents. Length-prefixing `rel` and `file_len` prevents boundary collisions
 /// between filenames and contents, and streaming 64 KiB chunks avoids buffering an entire
 /// plugin folder in RAM.
-pub fn folder_fingerprint(dir: &Path) -> Result<String, String> {
+fn collect_stamps(dir: &Path) -> Result<Vec<FileStamp>, String> {
     let mut paths = Vec::new();
     collect_files(dir, &mut paths)?;
     paths.sort();
@@ -60,23 +60,23 @@ pub fn folder_fingerprint(dir: &Path) -> Result<String, String> {
             .unwrap_or(0);
         stamps.push((rel.clone(), meta.len(), mtime));
     }
+    Ok(stamps)
+}
 
-    if let Some((cached_stamps, cached_fp)) =
-        FP_CACHE.lock().unwrap_or_else(|e| e.into_inner()).get(dir)
-    {
-        if *cached_stamps == stamps {
-            return Ok(cached_fp.clone());
-        }
-    }
-
+fn hash_stamps(dir: &Path, stamps: &[FileStamp], length_framed: bool) -> Result<String, String> {
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
-    for (rel, expected_len, _) in &stamps {
+    for (rel, expected_len, _) in stamps {
         let mut file = std::fs::File::open(dir.join(rel))
             .map_err(|e| format!("{rel} could not be read: {e}"))?;
-        hasher.update((rel.len() as u64).to_le_bytes());
-        hasher.update(rel.as_bytes());
-        hasher.update(expected_len.to_le_bytes());
+        if length_framed {
+            hasher.update((rel.len() as u64).to_le_bytes());
+            hasher.update(rel.as_bytes());
+            hasher.update(expected_len.to_le_bytes());
+        } else {
+            hasher.update(rel.as_bytes());
+            hasher.update([0u8]);
+        }
         let mut read_len = 0u64;
         loop {
             let n = file
@@ -91,18 +91,42 @@ pub fn folder_fingerprint(dir: &Path) -> Result<String, String> {
         if read_len != *expected_len {
             return Err(format!("{rel} changed while fingerprinting"));
         }
+        if !length_framed {
+            hasher.update([0xffu8]);
+        }
     }
     let hex: String = hasher
         .finalize()
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect();
-    let fp = format!("sha256:{hex}");
+    Ok(format!("sha256:{hex}"))
+}
+
+pub fn folder_fingerprint(dir: &Path) -> Result<String, String> {
+    let stamps = collect_stamps(dir)?;
+
+    if let Some((cached_stamps, cached_fp)) =
+        FP_CACHE.lock().unwrap_or_else(|e| e.into_inner()).get(dir)
+    {
+        if *cached_stamps == stamps {
+            return Ok(cached_fp.clone());
+        }
+    }
+
+    let fp = hash_stamps(dir, &stamps, true)?;
     FP_CACHE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .insert(dir.to_path_buf(), (stamps, fp.clone()));
     Ok(fp)
+}
+
+/// Pre-`152236d` (Floaty <= 0.3.2) delimiter-framed SHA-256 fingerprint (`rel\0bytes\xff`),
+/// used only to upgrade unchanged legacy approvals without forcing re-approval.
+pub fn legacy_sha256_v1_fingerprint(dir: &Path) -> Result<String, String> {
+    let stamps = collect_stamps(dir)?;
+    hash_stamps(dir, &stamps, false)
 }
 
 /// Lowercase hex SHA-256 of `bytes` (64 characters).
@@ -181,6 +205,8 @@ pub struct ArchiveReport {
     pub relation: String,
     /// The addresses the plugin may fetch, as the approval shows them.
     pub sources: Vec<String>,
+    /// The local loopback services the plugin may contact, as the approval shows them.
+    pub local_services: Vec<String>,
 }
 
 /// What an uninstall did.
@@ -201,6 +227,7 @@ const MAX_BYTES: u64 = 128 * 1024 * 1024;
 /// Drops its temporary scratch directory automatically if never committed.
 pub struct StagedArchive {
     pub report: ArchiveReport,
+    pub plugin: crate::plugins::InstalledPlugin,
     pub fingerprint: String,
     scratch: PathBuf,
     staged_dir: PathBuf,
@@ -248,18 +275,24 @@ pub fn stage_archive(archive: &Path, plugins_dir: &Path) -> Result<StagedArchive
                 .iter()
                 .map(crate::plugins::describe_source)
                 .collect(),
-            id: plugin.id,
-            name: plugin.name,
-            version: plugin.version,
-            author: plugin.author,
-            description: plugin.description,
+            local_services: plugin
+                .local_services
+                .iter()
+                .map(crate::plugins::describe_local_service)
+                .collect(),
+            id: plugin.id.clone(),
+            name: plugin.name.clone(),
+            version: plugin.version.clone(),
+            author: plugin.author.clone(),
+            description: plugin.description.clone(),
             api_version: plugin.api_version,
-            add_label: plugin.add_label,
+            add_label: plugin.add_label.clone(),
             files,
             size_bytes,
         };
         Ok(StagedArchive {
             report,
+            plugin,
             fingerprint,
             scratch: scratch.clone(),
             staged_dir,
@@ -817,6 +850,7 @@ mod tests {
         assert!(report.size_bytes > 0);
         assert_eq!(report.relation, "new");
         assert!(report.installed_version.is_none());
+        assert!(report.local_services.is_empty());
         assert!(
             !plugins.join("countdown").exists(),
             "inspecting installs nothing"
@@ -1003,6 +1037,37 @@ mod tests {
         let done = install_archive(&good_zip, &plugins, false).unwrap();
         assert_eq!(done.id, "countdown");
         assert!(plugins.join("countdown/index.js").is_file());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn folder_fingerprint_format_is_stable_across_releases() {
+        let dir = temp("stable-vector");
+        let plugin = dir.join("fixture");
+        std::fs::create_dir_all(plugin.join("sub")).unwrap();
+        std::fs::write(
+            plugin.join("plugin.json"),
+            br#"{"id":"fixture","version":"1.0.0"}
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            plugin.join("sub/index.js"),
+            b"export default { mount() {} };\n",
+        )
+        .unwrap();
+
+        let v2 = folder_fingerprint(&plugin).unwrap();
+        let v1 = legacy_sha256_v1_fingerprint(&plugin).unwrap();
+        assert_eq!(
+            v2,
+            "sha256:d9c602ba00ec1c5915e7ca13baac3f40bf0a7d979911b3f73e0a9ba40d066985"
+        );
+        assert_eq!(
+            v1,
+            "sha256:9b88d7445ef135492198202cbf58bb3e87f8f17815cd4d39821af1cd88ed8512"
+        );
+        assert_ne!(v1, v2);
         std::fs::remove_dir_all(&dir).ok();
     }
 }

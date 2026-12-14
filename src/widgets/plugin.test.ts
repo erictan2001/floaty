@@ -17,8 +17,10 @@ if (typeof window === "undefined") {
 }
 
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import {
   ALLOWED_PLUGIN_COMMANDS,
+  clearWidgetScope,
   createScopedPluginApi,
   pluginApi,
   widgetApi,
@@ -26,9 +28,20 @@ import {
 } from "./plugin";
 import { loadPluginManifest, type PluginManifestEntry } from "./pluginManifest";
 
+const eventHandlers = new Map<string, (event: { payload: unknown }) => void>();
+
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: vi.fn((cmd: string, args?: unknown) => Promise.resolve({ cmd, args })),
   convertFileSrc: (p: string) => `asset://${p}`,
+}));
+
+vi.mock("@tauri-apps/api/event", () => ({
+  listen: vi.fn((name: string, cb: (event: { payload: unknown }) => void) => {
+    eventHandlers.set(name, cb);
+    return Promise.resolve(() => {
+      eventHandlers.delete(name);
+    });
+  }),
 }));
 
 describe("Plugin Sandboxing and Scoped API", () => {
@@ -88,12 +101,16 @@ describe("Plugin Sandboxing and Scoped API", () => {
       installed("two", 2),
       installed("three", 3),
       installed("four", 4),
+      installed("five", 5),
       installed("zen", 3, ["zen"]),
+      installed("automous", 5, [], ["automous"]),
     ]);
     await loadPluginManifest();
     expect(pluginApi("three").apiVersion).toBe(3);
     expect(pluginApi("four").apiVersion).toBe(4);
+    expect(pluginApi("five").apiVersion).toBe(5);
     expect(pluginApi("three").source).toBeUndefined();
+    expect(pluginApi("five").localService).toBeUndefined();
     expect(pluginApi("two").every).toBe(widgetApi.every);
     expect(pluginApi("old").every).not.toBe(widgetApi.every);
     expect(() => pluginApi("two").source?.("zen")).toThrow('api.source needs "apiVersion": 3');
@@ -101,13 +118,104 @@ describe("Plugin Sandboxing and Scoped API", () => {
     expect(typeof pluginApi("four").style).toBe("function");
     expect(() => pluginApi("three").style("x", "*{}")).toThrow('api.style needs "apiVersion": 4');
     expect(() => pluginApi("two").style("x", "*{}")).toThrow('api.style needs "apiVersion": 4');
+    expect(() => pluginApi("four").localService?.("automous")).toThrow(
+      'api.localService needs "apiVersion": 5',
+    );
+    expect(() => pluginApi("three").localService?.("automous")).toThrow(
+      'api.localService needs "apiVersion": 5',
+    );
+    expect(() => pluginApi("old").localService?.("automous")).toThrow(
+      'api.localService needs "apiVersion": 5',
+    );
+    expect(() => pluginApi("automous").localService?.("unknown")).toThrow(
+      'automous declares no local service named "unknown"',
+    );
     await pluginApi("zen").source?.("zen");
     expect(invoke).toHaveBeenCalledWith("floaty_source", { kind: "zen", name: "zen" });
+  });
+
+  it("bridges localService request, openInBrowser and scoped SSE stream lifecycle", async () => {
+    const svc = pluginApi("automous").localService!("automous");
+
+    vi.mocked(invoke).mockResolvedValueOnce({
+      status: 201,
+      headers: { "content-type": "application/json" },
+      body: '{"ok":true}',
+    });
+    const res = await svc.request("/api/threads", {
+      method: "POST",
+      body: { title: "hello" },
+    });
+    expect(invoke).toHaveBeenCalledWith("floaty_local_request", {
+      kind: "automous",
+      service: "automous",
+      method: "POST",
+      path: "/api/threads",
+      headers: { "content-type": "application/json" },
+      body: '{"title":"hello"}',
+    });
+    expect(res.status).toBe(201);
+    expect(res.ok).toBe(true);
+    expect(res.json<{ ok: boolean }>()).toEqual({ ok: true });
+
+    await svc.openInBrowser("/threads/1");
+    expect(invoke).toHaveBeenCalledWith("floaty_open_local_service", {
+      kind: "automous",
+      service: "automous",
+      path: "/threads/1",
+    });
+
+    const received: Array<{ event: string; data: string; id?: string }> = [];
+    const onClose = vi.fn();
+    vi.mocked(invoke).mockResolvedValueOnce("local-stream-1");
+    const stop = await svc.stream("automous-1", "/api/events", {
+      onEvent: (ev) => received.push(ev),
+      onClose,
+    });
+    expect(listen).toHaveBeenCalledWith("floaty-local-stream", expect.any(Function));
+    expect(invoke).toHaveBeenCalledWith("floaty_local_stream_open", {
+      kind: "automous",
+      service: "automous",
+      method: undefined,
+      path: "/api/events",
+      headers: undefined,
+      body: undefined,
+    });
+
+    const emit = eventHandlers.get("floaty-local-stream")!;
+    emit({ payload: { streamId: "local-stream-1", event: "delta", data: "hi", id: "9" } });
+    expect(received).toEqual([{ event: "delta", data: "hi", id: "9" }]);
+
+    // Unmounting the widget closes the Rust SSE stream automatically.
+    clearWidgetScope("automous-1");
+    expect(invoke).toHaveBeenCalledWith("floaty_local_stream_close", {
+      streamId: "local-stream-1",
+    });
+    // Calling the returned cleanup afterwards is a safe no-op.
+    stop();
+
+    // Server-side error routes to onError and cleans up.
+    const onError = vi.fn();
+    vi.mocked(invoke).mockResolvedValueOnce("local-stream-2");
+    await svc.stream("automous-2", "/api/threads/1/messages", {
+      method: "POST",
+      body: { content: "ping" },
+      onEvent: () => undefined,
+      onError,
+    });
+    emit({ payload: { streamId: "local-stream-2", error: "local stream answered HTTP 500" } });
+    expect(onError).toHaveBeenCalledWith("local stream answered HTTP 500");
+    clearWidgetScope("automous-2");
   });
 });
 
 /** An installed plugin as the backend lists it, with only what the api choice reads. */
-function installed(id: string, api_version: number, sources: string[] = []): PluginManifestEntry {
+function installed(
+  id: string,
+  api_version: number,
+  sources: string[] = [],
+  local_services: string[] = [],
+): PluginManifestEntry {
   return {
     id,
     name: id,
@@ -126,6 +234,7 @@ function installed(id: string, api_version: number, sources: string[] = []): Plu
     author: "",
     api_version,
     sources,
+    local_services,
     trusted: true,
   };
 }

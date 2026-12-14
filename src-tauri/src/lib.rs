@@ -66,6 +66,9 @@ pub(crate) use plugin_commands::*;
 mod plugin_source;
 pub(crate) use plugin_source::*;
 
+mod plugin_local;
+pub(crate) use plugin_local::*;
+
 mod folders;
 pub(crate) use folders::*;
 
@@ -454,21 +457,9 @@ pub fn run() {
                     None,
                 );
             }
-            // Before the overlay asks for its manifest: it reads the approval state
-            // out of the settings, and a plugin that was already here must read as
-            // approved on this very first pass, or its widgets never mount.
-            migrate_plugin_trust(&handle);
-
-            // Spawn overlay window as early as possible so WebView2 initializes
-            // concurrently with disk scanning and plugin installation.
-            if let Err(e) = spawn_overlay_windows(&handle) {
-                log_line(&handle, &format!("spawn_overlay_window FAILED: {e}"));
-            }
-            // A pin survives a restart: whatever was pinned comes back in the top
-            // layer, which means building that layer again.
-            sync_top_overlay(&handle);
-            OVERLAYS_READY.store(true, std::sync::atomic::Ordering::SeqCst);
-
+            // Scan installed plugins and reconcile/upgrade trust grants BEFORE spawning
+            // overlays, so overlays asking `floaty_plugins` immediately see both the
+            // installed manifest list and upgraded capability grants.
             let (installed, rejected) = plugins::install_from(&plugins_dir(&handle));
             if !installed.is_empty() || !rejected.is_empty() {
                 log_line(
@@ -485,6 +476,17 @@ pub fn run() {
                     ),
                 );
             }
+            migrate_plugin_trust(&handle, &installed);
+
+            // Spawn overlay window after plugins and trust grants are ready so
+            // WebView2 initialization never races the first `floaty_plugins` call.
+            if let Err(e) = spawn_overlay_windows(&handle) {
+                log_line(&handle, &format!("spawn_overlay_window FAILED: {e}"));
+            }
+            // A pin survives a restart: whatever was pinned comes back in the top
+            // layer, which means building that layer again.
+            sync_top_overlay(&handle);
+            OVERLAYS_READY.store(true, std::sync::atomic::Ordering::SeqCst);
             let bg_app = handle.clone();
             tauri::async_runtime::spawn(async move {
                 upgrade_low_res_icons(&bg_app).await;
@@ -560,6 +562,10 @@ pub fn run() {
             floaty_open_log_folder,
             floaty_plugin_trust,
             floaty_source,
+            floaty_local_request,
+            floaty_local_stream_open,
+            floaty_local_stream_close,
+            floaty_open_local_service,
             floaty_notify,
             floaty_rehome_floaties,
             floaty_desktop_rect,
@@ -600,6 +606,7 @@ pub fn run() {
                     write_store_now(app);
                 }
                 if matches!(event, tauri::RunEvent::Exit) {
+                    plugin_local::close_all();
                     signal_shutdown();
                 }
             }
