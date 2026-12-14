@@ -135,3 +135,23 @@ Every section below documents an invariant where past changes entered a fix-then
 - Never persist raw physical Win32 coordinates into `WidgetRecord.x` / `WidgetRecord.y`.
 
 **Required Verification:** `npm test` + `cargo test` + `npm run verify:arrangement` (and `npm run verify:drag` on multi-monitor setups).
+
+---
+
+## Windows Start-on-Boot
+
+**Invariant:** Only release non-isolated Floaty builds (`!cfg!(debug_assertions)`, not under `target\debug`, and no `FLOATY_DATA_DIR` override) may write or delete `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Floaty`. When `start_on_boot` is enabled in a release launch, Floaty reconciles both `StartupApproved\Run` and the exact quoted executable path in `HKCU\...\Run\Floaty`, repairing stale, debug, moved, or unquoted entries automatically.
+
+**Historical Failure Modes:**
+
+- Running a debug build or fixture probe unconditionally called `tauri_plugin_autostart::enable()`, overwriting `HKCU\...\Run\Floaty` with `src-tauri\target\debug\floaty.exe `; at boot that console binary opened a terminal window and hung waiting for `http://localhost:1420`.
+- `auto-launch`'s `is_enabled()` only checked key existence + `StartupApproved\Run`, so subsequent release launches never detected or repaired a corrupted/stale `Run` path.
+
+**Owners:** `src-tauri/src/start_on_boot.rs`, `src-tauri/src/settings_store.rs`, `src-tauri/src/lib.rs`.
+
+**Forbidden Moves:**
+
+- Never register or mutate `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` from debug builds, `\target\debug\` executables, or `FLOATY_DATA_DIR` fixture runs.
+- Never trust `auto-launch::is_enabled()` alone without comparing the stored `Run` value against the quoted current executable path.
+
+**Required Verification:** `cargo test` (from `src-tauri`).

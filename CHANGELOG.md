@@ -48,6 +48,13 @@ The plugin API version is a different number with a policy of its own — see
 
 ### Fixed
 
+- **Desktop overlay stays visible on Show Desktop and desktop clicks.** Anchors bottom
+  overlays above the active Win32 desktop host (`Progman`/`WorkerW`), strips
+  minimize/maximize/sysmenu frame bits, and re-anchors on Show Desktop or display changes.
+- **Start-on-boot no longer registers debug/fixture builds and auto-repairs stale paths.**
+  Debug builds, `target\debug` binaries, and `FLOATY_DATA_DIR` launches leave
+  `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Floaty` untouched, while release
+  launches verify and repair stale or unquoted paths.
 - **Undo and redo reconcile the top overlay layer.** Undoing a scene apply that moved a
   floatie between the desktop layer and the always-on-top layer now rebuilds the right
   window; before, the wrong overlay window persisted.
