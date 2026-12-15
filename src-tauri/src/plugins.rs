@@ -106,6 +106,7 @@ impl PluginDef {
             trusted: true,
             sources: Vec::new(),
             local_services: Vec::new(),
+            pending_permissions: Vec::new(),
         }
     }
 }
@@ -454,6 +455,7 @@ pub fn manifest(disabled: &[String], approved: impl Fn(&str) -> bool) -> Vec<Plu
             trusted: approved(&p.id),
             sources: p.sources.iter().map(|s| s.name.clone()).collect(),
             local_services: p.local_services.iter().map(|s| s.name.clone()).collect(),
+            pending_permissions: Vec::new(),
         });
     }
     out
@@ -1071,6 +1073,9 @@ pub struct PluginInfo {
     pub sources: Vec<String>,
     /// The names of the local loopback services the plugin declares. Their ports stay in Rust.
     pub local_services: Vec<String>,
+    /// Newly requested permissions blocking automatic re-approval after a plugin update.
+    #[serde(default)]
+    pub pending_permissions: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1226,6 +1231,7 @@ mod tests {
         assert_eq!(folder["desktop_item"]["path_key"], "path");
         assert_eq!(folder["desktop_item"]["noun"], "folder floatie");
         assert_eq!(folder["desktop_item"]["group"], true);
+        assert_eq!(folder["pending_permissions"], serde_json::json!([]));
         assert!(folder.get("defaultSize").is_none());
 
         let note = serde_json::to_value(find("note").unwrap().info(&["note".to_string()])).unwrap();

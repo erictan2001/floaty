@@ -54,6 +54,8 @@ export interface PluginManifestEntry {
    * tab afterwards, and its widgets do not mount until then.
    */
   trusted: boolean;
+  /** Newly requested permissions blocking automatic re-approval after a plugin update. */
+  pending_permissions?: string[];
 }
 
 export interface PluginDesktopItem {
@@ -98,10 +100,6 @@ export function loadPluginManifest(): Promise<void> {
       log(`[plugin] manifest load failed: ${String(err)}`);
     });
   return pending;
-}
-
-export function manifestFor(kind: string): PluginManifestEntry | undefined {
-  return entries.get(kind);
 }
 
 /** The plugins the user installed, in manifest order. */

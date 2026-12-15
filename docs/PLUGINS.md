@@ -77,15 +77,19 @@ you install it, exactly as you would a browser extension. Installing a `.zip`
 changes nothing about that — it is a copy with the checks above, not a review.
 
 **Installing is approving.** An installed plugin is not loaded at all until it has
-been approved, and the approval is tied to a fingerprint of the files it was given
-for: replace `index.js` and floaty asks again, because approving code is not
-approving whatever lands in its place next. Install from a `.zip` and the dialog is
-the approval — it shows the name, the author, the version, the size, the plugin api
-version, what it replaces and every address it may fetch. A folder dropped into the
-plugins directory by hand is listed in **Plugins** with an _approve plugin_ button, and
-nothing happens until you press it and answer the native dialog that shows what the
-plugin is and may reach. This replaced the old behaviour, where any folder with a manifest ran on
-the next launch.
+been approved in the native dialog. Install from a `.zip` and the dialog is the
+approval — it shows the name, the author, the version, the size, the plugin api
+version, what it replaces, every external `sources` address it may fetch, and every
+local `localServices` endpoint it may reach. A folder dropped into the plugins
+directory by hand is listed in **Plugins** with an _approve plugin_ button, and nothing
+happens until you press it and answer the native dialog.
+
+Approval records a capability grant (`sources`, `localServices`, `desktopItem`, and
+`author`) rather than invalidating on every file edit: Floaty updates and
+same-privilege plugin updates stay approved automatically. Updates that request new
+`sources`, new `localServices`, `desktopItem` access, change `author`, or downgrade via
+`.zip` require re-approval, and **Plugins** lists the newly requested permissions before
+you re-approve. Symlinked plugin folders and invalid manifests remain refused.
 
 ## Writing a plugin
 

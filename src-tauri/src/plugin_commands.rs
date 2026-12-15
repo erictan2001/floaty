@@ -35,22 +35,50 @@ pub(crate) fn floaty_plugins(app: AppHandle) -> Vec<PluginInfo> {
     plugin_listing(&app)
 }
 
+fn plugin_pending_permissions(
+    settings: &FloatSettings,
+    dir: &std::path::Path,
+    id: &str,
+) -> Vec<String> {
+    let Some(PluginTrustEntry::Grant(grant)) = settings.plugin_trust.get(id) else {
+        return Vec::new();
+    };
+    let Ok(manifest) = plugins::read_plugin(dir) else {
+        return Vec::new();
+    };
+    if manifest.id != id {
+        return Vec::new();
+    }
+    grant.escalations(&manifest)
+}
+
 /// The plugin list as the windows see it, approval included.
 ///
 /// The one producer: the settings page and both `floaty-plugins-changed` emit sites hand
 /// out this list and no other, so a payload cannot claim that the user approved code they
 /// never read. Built-ins are floaty's own code and always approved; an installed plugin is
-/// approved by *fingerprint*, meaning the files on disk are the ones the user read.
+/// approved by capability grant, and any new permissions blocking re-approval are reported
+/// in `pending_permissions`.
 pub(crate) fn plugin_listing(app: &AppHandle) -> Vec<PluginInfo> {
     let settings = load_settings(app);
     let dir = plugins_dir(app);
-    plugins::manifest(&settings.disabled, |id| {
+    let mut entries = plugins::manifest(&settings.disabled, |id| {
         // The name rule, again, on the way to `dir.join(id)`: a manifest's id has
         // already been through the grammar, so nothing unapproved is being read
         // today — but the answer to "is this approved" is a *path*, and a path
         // assembled from a name is only as safe as the check above it.
         plugins::is_plugin_folder_name(id) && plugin_approved(&settings, &dir.join(id), id)
-    })
+    });
+    for entry in &mut entries {
+        if entry.source == "installed"
+            && !entry.trusted
+            && plugins::is_plugin_folder_name(&entry.id)
+        {
+            entry.pending_permissions =
+                plugin_pending_permissions(&settings, &dir.join(&entry.id), &entry.id);
+        }
+    }
+    entries
 }
 
 impl PluginTrustGrant {
@@ -1416,5 +1444,52 @@ mod tests {
         assert_eq!(decoded, grant);
 
         assert!(serde_json::from_str::<PluginTrustEntry>("{}").is_err());
+    }
+
+    #[test]
+    fn pending_permissions_reports_only_grant_escalations() {
+        let tmp = temp_plugins_dir("pending-perms");
+        let dir = write_test_plugin(
+            &tmp.0,
+            "weather",
+            serde_json::json!({
+                "id": "weather",
+                "name": "Weather",
+                "version": "1.0.0",
+                "apiVersion": 5,
+                "author": "alice",
+                "entry": "index.js"
+            }),
+            "export default { mount() {} };\n",
+        );
+
+        let mut settings = default_test_settings();
+        assert!(plugin_pending_permissions(&settings, &dir, "weather").is_empty());
+
+        let grant = grant_for_dir(&dir);
+        settings
+            .plugin_trust
+            .insert("weather".into(), PluginTrustEntry::Grant(grant));
+        assert!(plugin_pending_permissions(&settings, &dir, "weather").is_empty());
+
+        write_test_plugin(
+            &tmp.0,
+            "weather",
+            serde_json::json!({
+                "id": "weather",
+                "name": "Weather",
+                "version": "1.1.0",
+                "apiVersion": 5,
+                "author": "alice",
+                "entry": "index.js",
+                "sources": [{ "name": "api", "url": "https://api.example.com/v1", "every": 60 }],
+                "localServices": [{ "name": "daemon", "port": 7432 }]
+            }),
+            "export default { mount() {} };\n",
+        );
+        let pending = plugin_pending_permissions(&settings, &dir, "weather");
+        assert_eq!(pending.len(), 2, "{pending:?}");
+        assert!(pending[0].contains("https://api.example.com/v1"));
+        assert!(pending[1].contains("daemon -> http://127.0.0.1:7432"));
     }
 }

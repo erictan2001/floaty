@@ -56,6 +56,18 @@ The plugin API version is a different number with a policy of its own — see
 
 ### Fixed
 
+- **New widgets no longer spawn on top of existing icons.** `seed_record_in_store` picks an
+  unobstructed grid slot on the primary monitor (`pick_free_spot`) when the default cascade
+  position overlaps an existing floatie.
+- **File moves and renames refuse to overwrite colliding names atomically.** `placement.rs`
+  uses Win32 `MoveFileExW` without `MOVEFILE_REPLACE_EXISTING` and retries with the next free
+  numbered name on concurrent collisions.
+- **Settings explains why a plugin update needs re-approval.** Plugins paused after an update
+  show the newly requested capabilities and a `re-approve plugin` action in **Settings →
+  Plugins**.
+- **Probe and release-feed resilience.** `verify/runtime.mjs` detects an already-running
+  `floaty.exe` or early exit immediately instead of waiting for a 240s timeout, and
+  `scripts/verify-updater-feed.mjs` retries transient network and 5xx responses.
 - **Desktop overlay stays visible on Show Desktop and desktop clicks.** Anchors bottom
   overlays above the active Win32 desktop host (`Progman`/`WorkerW`), strips
   minimize/maximize/sysmenu frame bits, and re-anchors on Show Desktop or display changes.

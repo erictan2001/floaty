@@ -82,6 +82,7 @@ const WIRE_FIELDS = [
   "entry",
   "sources",
   "local_services",
+  "pending_permissions",
 ];
 const manifestSource = read(join(SOURCE, "pluginManifest.ts"));
 const forgotten = WIRE_FIELDS.filter((field) => !manifestSource.includes(field));

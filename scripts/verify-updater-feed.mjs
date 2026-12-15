@@ -209,13 +209,48 @@ function versionInName(name) {
 
 // ------------------------------------------------------------- the GitHub API --
 
+const RETRYABLE_STATUSES = new Set([408, 429]);
+
+async function fetchWithRetry(url, init, label, { retries = 3, baseDelayMs = 1500 } = {}) {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      const response = await fetch(url, init);
+      if (
+        (RETRYABLE_STATUSES.has(response.status) || response.status >= 500) &&
+        attempt <= retries
+      ) {
+        const delayMs = baseDelayMs * attempt;
+        note(
+          "retrying",
+          `${label} returned ${response.status} (attempt ${attempt}/${retries}, waiting ${delayMs}ms)`,
+        );
+        await new Promise((r) => setTimeout(r, delayMs));
+        continue;
+      }
+      return response;
+    } catch (error) {
+      if (attempt > retries) throw error;
+      const delayMs = baseDelayMs * attempt;
+      note(
+        "retrying",
+        `${label} failed (${error.message}; attempt ${attempt}/${retries}, waiting ${delayMs}ms)`,
+      );
+      await new Promise((r) => setTimeout(r, delayMs));
+    }
+  }
+}
+
 async function apiJson(url, token, what) {
-  const response = await fetch(url, {
-    headers: {
-      accept: "application/vnd.github+json",
-      ...(token ? { authorization: `Bearer ${token}` } : {}),
+  const response = await fetchWithRetry(
+    url,
+    {
+      headers: {
+        accept: "application/vnd.github+json",
+        ...(token ? { authorization: `Bearer ${token}` } : {}),
+      },
     },
-  });
+    what,
+  );
   if (!response.ok) {
     throw new Error(`GET ${what} answered ${response.status} ${response.statusText}`);
   }
@@ -249,13 +284,17 @@ async function downloadAsset(api, repo, asset, token) {
   // one an unauthenticated request redirects to the CDN, which is what an installed copy
   // does too
   const url = asset.url || `${api}/repos/${repo}/releases/assets/${asset.id}`;
-  const response = await fetch(url, {
-    headers: {
-      accept: "application/octet-stream",
-      ...(token ? { authorization: `Bearer ${token}` } : {}),
+  const response = await fetchWithRetry(
+    url,
+    {
+      headers: {
+        accept: "application/octet-stream",
+        ...(token ? { authorization: `Bearer ${token}` } : {}),
+      },
+      redirect: "follow",
     },
-    redirect: "follow",
-  });
+    `download ${asset.name}`,
+  );
   if (!response.ok) {
     throw new Error(`downloading ${asset.name} answered ${response.status} ${response.statusText}`);
   }
@@ -674,15 +713,19 @@ async function publish({ api, repo, release, token, dryRun }) {
     note("dry run", `would publish release ${release.id} (${release.html_url})`);
     return;
   }
-  const response = await fetch(`${api}/repos/${repo}/releases/${release.id}`, {
-    method: "PATCH",
-    headers: {
-      accept: "application/vnd.github+json",
-      "content-type": "application/json",
-      authorization: `Bearer ${token}`,
+  const response = await fetchWithRetry(
+    `${api}/repos/${repo}/releases/${release.id}`,
+    {
+      method: "PATCH",
+      headers: {
+        accept: "application/vnd.github+json",
+        "content-type": "application/json",
+        authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ draft: false }),
     },
-    body: JSON.stringify({ draft: false }),
-  });
+    `publish release ${release.id}`,
+  );
   if (!response.ok) {
     throw new Error(
       `publishing release ${release.id} answered ${response.status} ${response.statusText}`,

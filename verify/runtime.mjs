@@ -474,6 +474,24 @@ export class Fixture {
   }
 }
 
+function runningFloatyPids() {
+  if (process.platform !== "win32") return [];
+  try {
+    const out = spawnSync("tasklist", ["/FI", "IMAGENAME eq floaty.exe", "/FO", "CSV", "/NH"], {
+      encoding: "utf8",
+    });
+    if (out.status !== 0 || !out.stdout) return [];
+    const pids = [];
+    for (const line of out.stdout.split(/\r?\n/)) {
+      const m = line.trim().match(/^"floaty\.exe","(\d+)"/i);
+      if (m) pids.push(Number(m[1]));
+    }
+    return pids;
+  } catch {
+    return [];
+  }
+}
+
 /**
  * Start the app against a fixture world and attach to it.
  *
@@ -497,6 +515,14 @@ export async function launch({
     throw new Error(
       `verify: ${already.length} overlay page(s) are already on port ${port} — an app is running. ` +
         "Stop it (the user's own, or a leftover from an interrupted run) and retry.",
+    );
+  }
+  const runningPids = runningFloatyPids();
+  if (runningPids.length) {
+    throw new Error(
+      `verify: floaty.exe is already running (PID ${runningPids.join(", ")}) — ` +
+        "tauri-plugin-single-instance prevents a second instance from opening its debug port. " +
+        "Stop the running Floaty process and retry.",
     );
   }
 
@@ -537,6 +563,10 @@ export async function launch({
   let output = "";
   child.stdout.on("data", (b) => (output += b.toString()));
   child.stderr.on("data", (b) => (output += b.toString()));
+  let childExited = null;
+  child.on("exit", (code, signal) => {
+    childExited = { code, signal };
+  });
 
   // The app must not outlive the probe, however the probe ends. An uncaught throw would
   // otherwise leave an overlay on the user's screen and a debug port for the next run to
@@ -567,9 +597,21 @@ export async function launch({
   const app = await (async () => {
     const deadline = Date.now() + timeout * 1000;
     for (;;) {
+      if (childExited) {
+        const tail = output.slice(-2000);
+        throw new Error(
+          `verify: floaty dev process exited early (code=${childExited.code}, signal=${childExited.signal})\n${tail}`,
+        );
+      }
       try {
         return await attach({ port, screens: 1, timeout: 5 });
       } catch (error) {
+        if (childExited) {
+          const tail = output.slice(-2000);
+          throw new Error(
+            `verify: floaty dev process exited early (code=${childExited.code}, signal=${childExited.signal})\n${tail}`,
+          );
+        }
         if (Date.now() > deadline) {
           await stop(child, port);
           throw new Error(

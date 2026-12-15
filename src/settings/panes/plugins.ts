@@ -136,25 +136,28 @@ function pluginCard(entry: PluginManifestEntry): HTMLElement {
   // Only an installed plugin has code to trust and a folder to take away: a
   // built-in is floaty itself, and the switch above is how it is turned off.
   if (entry.source === "installed") {
+    const escalations = entry.pending_permissions ?? [];
     if (!entry.trusted) {
-      item.append(
-        el(
-          "p",
-          "set-sub set-warn",
-          "Not approved — its floaties will not mount until you approve it.",
-        ),
-      );
+      const warning =
+        escalations.length > 0
+          ? `Needs re-approval — this update requests new permissions: ${escalations.join("; ")}. Its floaties will not mount until you re-approve it.`
+          : "Not approved — its floaties will not mount until you approve it.";
+      item.append(el("p", "set-sub set-warn", warning));
     }
     const plugin = pluginFor(entry.id);
     addPluginSettings(item, plugin);
 
+    const approveLabel = entry.trusted
+      ? "withdraw approval"
+      : escalations.length > 0
+        ? "re-approve plugin"
+        : "approve plugin";
     const controls = actionRow();
     controls.append(
-      action(
-        entry.trusted ? "withdraw approval" : "approve plugin",
-        () => setPluginTrusted(entry, !entry.trusted),
-        { cls: "pill ghost", busyLabel: entry.trusted ? "withdrawing…" : "approving…" },
-      ),
+      action(approveLabel, () => setPluginTrusted(entry, !entry.trusted), {
+        cls: "pill ghost",
+        busyLabel: entry.trusted ? "withdrawing…" : "approving…",
+      }),
       action("remove plugin", () => removePlugin(entry), {
         cls: "pill danger-btn",
         busyLabel: "removing…",
