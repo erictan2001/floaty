@@ -844,12 +844,7 @@ pub(crate) async fn floaty_icon(id: String, app: AppHandle) -> Result<String, St
     let target = store::with(&app, |s| {
         s.get(&id)
             .filter(|r| is_path_kind(&r.kind))
-            .and_then(|r| {
-                r.data
-                    .get("target")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string())
-            })
+            .and_then(record_path)
             .ok_or("launcher not found")
     })?;
     if target.trim().is_empty() {
@@ -899,7 +894,7 @@ pub(crate) async fn upgrade_low_res_icons(app: &AppHandle) {
         s.iter()
             .filter(|r| is_path_kind(&r.kind))
             .filter_map(|r| {
-                let target = r.data.get("target")?.as_str()?.to_string();
+                let target = record_path(r)?;
                 let icon = r.data.get("icon").and_then(|v| v.as_str()).unwrap_or("");
                 if (migrate || icons::is_low_res(icon)) && !target.trim().is_empty() {
                     Some((r.id.clone(), target))

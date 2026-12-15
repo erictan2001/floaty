@@ -448,12 +448,7 @@ pub(crate) fn floaty_launch(id: String, app: AppHandle) -> Result<(), String> {
     let target = store::with(&app, |s| {
         s.get(&id)
             .filter(|r| is_path_kind(&r.kind))
-            .and_then(|r| {
-                r.data
-                    .get("target")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string())
-            })
+            .and_then(record_path)
             .ok_or("launcher not found")
     })?;
     if target.trim().is_empty() {
@@ -640,14 +635,7 @@ pub(crate) fn floaty_dropped_inner(
     let root = files_root_dir(&app);
 
     if target_kind == "folder" {
-        let folder_path = store::with(&app, |s| {
-            s.get(&target_id).and_then(|rec| {
-                rec.data
-                    .get("path")
-                    .and_then(|v| v.as_str())
-                    .map(|p| p.to_string())
-            })
-        });
+        let folder_path = store::with(&app, |s| s.get(&target_id).and_then(record_path));
         // Run disk file moves, shortcut COM calls, and icon extraction outside the store lock
         // so other desktop reads/writes are never blocked behind Explorer/disk I/O.
         if let Some(ref fpath) = folder_path {
@@ -844,11 +832,7 @@ pub(crate) fn floaty_ungroup(
         if rec.kind != "folder" {
             return Err("not a folder".into());
         }
-        let folder_path = rec
-            .data
-            .get("path")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
+        let folder_path = record_path(rec);
         let mut items = folder_items(rec);
         if index >= items.len() {
             return Err("bad index".into());
@@ -955,11 +939,7 @@ pub(crate) fn floaty_rename_folder_dir(
 ) -> Result<(), String> {
     let old_p = store::with(&app, |s| -> Result<Option<String>, String> {
         let rec = s.get(&folder_id).ok_or("folder not found")?;
-        Ok(rec
-            .data
-            .get("path")
-            .and_then(|v| v.as_str())
-            .map(|p| p.to_string()))
+        Ok(record_path(rec))
     })?;
     let Some(old_p) = old_p else {
         return Ok(());
@@ -984,11 +964,9 @@ pub(crate) fn floaty_rename_folder_dir(
     }
     store::with(&app, |s| {
         s.edit(&folder_id, |rec| {
+            let path_key = plugins::path_key(&rec.kind).unwrap_or_else(|| "path".to_string());
             if let Some(obj) = rec.data.as_object_mut() {
-                obj.insert(
-                    "path".to_string(),
-                    serde_json::Value::String(new_p_str.clone()),
-                );
+                obj.insert(path_key, serde_json::Value::String(new_p_str.clone()));
                 obj.insert(
                     "name".to_string(),
                     serde_json::Value::String(new_name.clone()),
@@ -1113,20 +1091,11 @@ pub(crate) fn sync_root(
         let occupied: Vec<(i32, i32)> = s.iter().map(|w| (w.x, w.y)).collect();
         let mut map: HashMap<String, (String, String)> = HashMap::new();
         for w in s.iter() {
-            if w.kind == "folder" {
-                if let Some(p) = w.data.get("path").and_then(|v| v.as_str()) {
-                    map.insert(
-                        crate::asset_scope::path_key(p),
-                        (w.id.clone(), "folder".to_string()),
-                    );
-                }
-            } else if is_path_kind(&w.kind) {
-                if let Some(p) = w.data.get("target").and_then(|v| v.as_str()) {
-                    map.insert(
-                        crate::asset_scope::path_key(p),
-                        (w.id.clone(), w.kind.clone()),
-                    );
-                }
+            if let Some(p) = record_path(w) {
+                map.insert(
+                    crate::asset_scope::path_key(&p),
+                    (w.id.clone(), w.kind.clone()),
+                );
             }
         }
         (occupied, map)

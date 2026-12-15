@@ -35,7 +35,7 @@ pub(crate) fn folder_under(
             if !exchange::hits(&tile, x, y) {
                 continue;
             }
-            let Some(path) = rec.data.get("path").and_then(|v| v.as_str()) else {
+            let Some(path) = record_path(rec) else {
                 continue;
             };
             let dir = std::path::PathBuf::from(path);
@@ -308,18 +308,10 @@ pub(crate) fn place_arrived(app: &AppHandle, landed: &[String], x: i32, y: i32) 
     let mut moved: Vec<WidgetRecord> = Vec::new();
     store::with(app, |s| {
         for (index, target) in landed.iter().enumerate() {
-            // A file record keeps its path in `target` and a folder in `path`; either way
-            // this is the record for the file that just arrived.
+            // A record keeps its disk path under `plugins::path_key(kind)`.
             let Some(id) = s
                 .iter()
-                .find(|r| {
-                    ["path", "target"].iter().any(|key| {
-                        r.data
-                            .get(*key)
-                            .and_then(|v| v.as_str())
-                            .is_some_and(|p| p.eq_ignore_ascii_case(target))
-                    })
-                })
+                .find(|r| record_path(r).is_some_and(|p| p.eq_ignore_ascii_case(target)))
                 .map(|r| r.id.clone())
             else {
                 continue;

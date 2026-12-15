@@ -11,9 +11,9 @@
 //! [`checked_name`], [`free_name`], [`rename_in_place`], [`place_into`] and
 //! [`create_new_folder`].
 //!
-//! Known limit, unchanged from before this module existed: whether a name is free is decided by
-//! looking, and the move is a separate step — `rename` on Windows writes over whatever is there.
-//! Two placements racing for one name is the case this does not close (see BACKLOG).
+//! Both [`place_into`] and [`rename_in_place`] refuse to overwrite an existing
+//! destination atomically (no `MOVEFILE_REPLACE_EXISTING` on Windows), retrying with a
+//! free numbered name on `AlreadyExists`.
 
 use std::path::{Path, PathBuf};
 
@@ -110,6 +110,50 @@ pub(crate) fn free_name(dir: &Path, name: impl AsRef<Path>) -> Result<PathBuf, S
 ///
 /// The exception is the item's own name in another case. Windows remembers one case at a time,
 /// so `Marina` → `MARINA` is the same place spelled differently, not a collision.
+fn move_no_replace(from: &Path, dest: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::core::PCWSTR;
+        use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS};
+        use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVE_FILE_FLAGS};
+
+        let from_wide: Vec<u16> = from
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let dest_wide: Vec<u16> = dest
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let res = unsafe {
+            MoveFileExW(
+                PCWSTR(from_wide.as_ptr()),
+                PCWSTR(dest_wide.as_ptr()),
+                MOVE_FILE_FLAGS(0),
+            )
+        };
+        res.map_err(|e| {
+            if e.code() == ERROR_ALREADY_EXISTS.to_hresult()
+                || e.code() == ERROR_FILE_EXISTS.to_hresult()
+            {
+                std::io::Error::from(std::io::ErrorKind::AlreadyExists)
+            } else {
+                std::io::Error::other(e.to_string())
+            }
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        if dest.exists() {
+            return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists));
+        }
+        std::fs::rename(from, dest)
+    }
+}
+
 pub(crate) fn rename_in_place(from: &Path, new_name: &str) -> Result<PathBuf, String> {
     let name = checked_name(new_name)?;
     let parent = from
@@ -122,11 +166,20 @@ pub(crate) fn rename_in_place(from: &Path, new_name: &str) -> Result<PathBuf, St
     if dest == from {
         return Ok(dest);
     }
-    if dest.exists() && !same_name_other_case(&dest, from) {
+    if same_name_other_case(&dest, from) {
+        std::fs::rename(from, &dest).map_err(|e| format!("rename failed: {e}"))?;
+        return Ok(dest);
+    }
+    if dest.exists() {
         return Err(format!("'{name}' already exists here"));
     }
-    std::fs::rename(from, &dest).map_err(|e| format!("rename failed: {e}"))?;
-    Ok(dest)
+    match move_no_replace(from, &dest) {
+        Ok(()) => Ok(dest),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            Err(format!("'{name}' already exists here"))
+        }
+        Err(e) => Err(format!("rename failed: {e}")),
+    }
 }
 
 /// Do these two paths name the same item, differing only in the case of the last part?
@@ -156,12 +209,18 @@ pub(crate) fn place_into(from: &Path, dir: &Path, name: Option<&str>) -> Result<
     if !from.exists() {
         return Err(format!("{} no longer exists", from.display()));
     }
-    let dest = free_name(dir, &wanted)?;
-    if dest == from {
-        return Ok(dest);
+    for _ in 0..64 {
+        let dest = free_name(dir, &wanted)?;
+        if dest == from {
+            return Ok(dest);
+        }
+        match move_no_replace(from, &dest) {
+            Ok(()) => return Ok(dest),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("move {} FAILED: {e}", from.display())),
+        }
     }
-    std::fs::rename(from, &dest).map_err(|e| format!("move {} FAILED: {e}", from.display()))?;
-    Ok(dest)
+    Err(format!("could not find a free name for '{wanted}'"))
 }
 
 /// Make the next free `New folder (n)` in `dir` and return its path.
@@ -335,5 +394,45 @@ mod tests {
         std::fs::create_dir(dir.join("New folder (3)")).unwrap();
         assert_eq!(create_new_folder(&dir).unwrap(), dir.join("New folder (4)"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn move_no_replace_refuses_existing_destination_without_overwriting() {
+        let dir = scratch("no-replace");
+        let from = dir.join("from.txt");
+        let dest = dir.join("dest.txt");
+        std::fs::write(&from, b"new").unwrap();
+        std::fs::write(&dest, b"existing").unwrap();
+
+        let err = move_no_replace(&from, &dest).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&from).unwrap(), b"new");
+        assert_eq!(std::fs::read(&dest).unwrap(), b"existing");
+    }
+
+    #[test]
+    fn place_into_does_not_overwrite_when_two_threads_race_for_same_name() {
+        let dir = scratch("race");
+        let src_a = dir.join("a");
+        let src_b = dir.join("b");
+        let dst = dir.join("dst");
+        std::fs::create_dir_all(&src_a).unwrap();
+        std::fs::create_dir_all(&src_b).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+
+        let file_a = src_a.join("shared.txt");
+        let file_b = src_b.join("shared.txt");
+        std::fs::write(&file_a, b"alpha").unwrap();
+        std::fs::write(&file_b, b"beta").unwrap();
+
+        let (dst_a, dst_b) = (dst.clone(), dst.clone());
+        let h1 = std::thread::spawn(move || place_into(&file_a, &dst_a, None).unwrap());
+        let h2 = std::thread::spawn(move || place_into(&file_b, &dst_b, None).unwrap());
+        let res_a = h1.join().unwrap();
+        let res_b = h2.join().unwrap();
+
+        assert_ne!(res_a, res_b);
+        assert_eq!(std::fs::read(&res_a).unwrap(), b"alpha");
+        assert_eq!(std::fs::read(&res_b).unwrap(), b"beta");
     }
 }

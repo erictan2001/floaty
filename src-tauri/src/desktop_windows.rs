@@ -679,6 +679,77 @@ pub(crate) fn hide_widget(app: &AppHandle, id: &str) {
     }
 }
 
+fn overlaps_any(
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    existing: &[(f64, f64, f64, f64)],
+    gap: f64,
+) -> bool {
+    let left = x - gap;
+    let right = x + w + gap;
+    let top = y - gap;
+    let bottom = y + h + gap;
+    existing
+        .iter()
+        .any(|&(ox, oy, ow, oh)| left < ox + ow && right > ox && top < oy + oh && bottom > oy)
+}
+
+fn grid_coords(min_v: f64, max_v: f64, step: f64) -> Vec<f64> {
+    let mut coords = Vec::new();
+    let mut v = min_v;
+    while v <= max_v {
+        coords.push(v);
+        v += step;
+    }
+    if coords.last().is_none_or(|&last| (max_v - last) > 0.5) {
+        coords.push(max_v);
+    }
+    coords
+}
+
+/// Pick a non-overlapping spot on `area` for a newly created widget of size `(w, h)`.
+///
+/// Tries the deterministic cascade position first (so empty desktops keep their familiar
+/// diagonal cascade) and scans a grid of clear spots when an existing icon or widget
+/// occupies it, falling back to the clamped cascade spot if the screen is packed full.
+fn pick_free_spot(
+    existing: &[(f64, f64, f64, f64)],
+    w: f64,
+    h: f64,
+    area: screens::Rect,
+    seed_n: u64,
+) -> (i32, i32) {
+    let edge = 16.0;
+    let gap = 12.0;
+    let step = 40.0;
+
+    let min_x = area.x + edge;
+    let min_y = area.y + edge;
+    let max_x = (area.x + area.w - w - edge).max(min_x);
+    let max_y = (area.y + area.h - h - edge).max(min_y);
+
+    let cx = (area.x + 140.0 + ((seed_n as i32 * 47) % 480) as f64).clamp(min_x, max_x);
+    let cy = (area.y + 140.0 + ((seed_n as i32 * 31) % 320) as f64).clamp(min_y, max_y);
+
+    if !overlaps_any(cx, cy, w, h, existing, gap) {
+        return (cx.round() as i32, cy.round() as i32);
+    }
+
+    let ys = grid_coords(min_y, max_y, step);
+    let xs = grid_coords(min_x, max_x, step);
+    for &y in &ys {
+        for &x in &xs {
+            if !overlaps_any(x, y, w, h, existing, gap) {
+                return (x.round() as i32, y.round() as i32);
+            }
+        }
+    }
+
+    (cx.round() as i32, cy.round() as i32)
+}
+
 /// Seed a widget record into the store without calling `show_widget`.
 ///
 /// Startup paths run before `spawn_overlay_windows`, when `is_overlay_running` is still false;
@@ -700,10 +771,35 @@ pub(crate) fn seed_record_in_store(
             set_plugin_enabled(app, kind, true);
         }
     }
+    let primary_area = if at.is_none() {
+        let list = screens(app);
+        list.iter()
+            .find(|s| s.primary)
+            .or_else(|| list.first())
+            .map(|s| s.logical)
+    } else {
+        None
+    };
     let rec = store::with(app, |s| {
         let n = s.next_number();
         let id = format!("{kind}-{n}");
-        let (x, y) = at.unwrap_or((140 + ((n as i32 * 47) % 480), 140 + ((n as i32 * 31) % 320)));
+        let (x, y) = match at {
+            Some(pos) => pos,
+            None => match primary_area {
+                Some(area) => {
+                    let existing: Vec<(f64, f64, f64, f64)> = s
+                        .iter()
+                        .map(|r| {
+                            let (ew, eh) = plugins::size(&r.kind, &r.data);
+                            (r.x as f64, r.y as f64, ew, eh)
+                        })
+                        .collect();
+                    let (w, h) = plugins::size(kind, &data);
+                    pick_free_spot(&existing, w, h, area, n)
+                }
+                None => (140 + ((n as i32 * 47) % 480), 140 + ((n as i32 * 31) % 320)),
+            },
+        };
         let rec = WidgetRecord {
             id,
             kind: kind.to_string(),
@@ -770,4 +866,46 @@ pub(crate) fn show_settings(app: &AppHandle) -> tauri::Result<()> {
         &format!("settings built, visible={:?}", w.is_visible()),
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod placement_tests {
+    use super::*;
+
+    #[test]
+    fn free_spot_keeps_unobstructed_cascade_position() {
+        let area = screens::Rect::new(0.0, 0.0, 1440.0, 960.0);
+        let (x, y) = pick_free_spot(&[], 300.0, 330.0, area, 1);
+        assert_eq!((x, y), (187, 171));
+    }
+
+    #[test]
+    fn free_spot_avoids_overlapping_existing_icons_and_widgets() {
+        let area = screens::Rect::new(0.0, 0.0, 1440.0, 960.0);
+        // Occupy the cascade point (187, 171) so the new widget must pick a clear spot.
+        let existing = vec![(180.0, 160.0, 300.0, 330.0)];
+        let (x, y) = pick_free_spot(&existing, 300.0, 330.0, area, 1);
+        assert!(!overlaps_any(
+            x as f64, y as f64, 300.0, 330.0, &existing, 12.0
+        ));
+        assert!(x >= 16 && y >= 16);
+    }
+
+    #[test]
+    fn free_spot_respects_nonzero_screen_origin_and_bounds() {
+        let area = screens::Rect::new(1920.0, 100.0, 1280.0, 720.0);
+        let (x, y) = pick_free_spot(&[], 300.0, 330.0, area, 1);
+        assert_eq!((x, y), (1920 + 187, 100 + 171));
+        assert!((x as f64) + 300.0 <= area.x + area.w - 16.0);
+        assert!((y as f64) + 330.0 <= area.y + area.h - 16.0);
+    }
+
+    #[test]
+    fn free_spot_falls_back_to_clamped_cascade_when_screen_is_full() {
+        let area = screens::Rect::new(0.0, 0.0, 400.0, 400.0);
+        let existing = vec![(0.0, 0.0, 400.0, 400.0)];
+        let (x, y) = pick_free_spot(&existing, 300.0, 330.0, area, 5);
+        // Clamped max_x = 400 - 300 - 16 = 84; max_y = 400 - 330 - 16 = 54.
+        assert_eq!((x, y), (84, 54));
+    }
 }

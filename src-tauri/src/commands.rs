@@ -134,7 +134,7 @@ pub(crate) async fn floaty_save(mut record: WidgetRecord, app: AppHandle) {
                 set_folder_items(&mut record, &incoming_items);
             }
         }
-        s.put(record);
+        s.save_if_alive(record);
     });
 }
 

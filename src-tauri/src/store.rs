@@ -81,6 +81,19 @@ impl StoreData {
         self.dead.contains(id)
     }
 
+    /// Add or replace a record only if its id has not been tombstoned.
+    ///
+    /// Returns `true` when the record was saved, or `false` when the id was already removed
+    /// so a late save from a closing window cannot resurrect a deleted or merged widget.
+    pub(crate) fn save_if_alive(&mut self, record: WidgetRecord) -> bool {
+        if self.dead.contains(&record.id) {
+            return false;
+        }
+        self.widgets.insert(record.id.clone(), record);
+        self.touched = true;
+        true
+    }
+
     /// Add or replace a record. A record that is here is live, so the tombstone goes:
     /// that is what makes undo's restore (and a folder-merge's re-add) work.
     pub(crate) fn put(&mut self, record: WidgetRecord) {
@@ -577,5 +590,21 @@ mod tests {
 
         store.set_next(9);
         assert_eq!(store.next_number(), 10);
+    }
+
+    #[test]
+    fn save_if_alive_refuses_tombstoned_id_without_touching_store() {
+        let mut store = StoreData::default();
+        store.put(rec("note-1"));
+        assert!(store.remove("note-1").is_some());
+        store.touched = false;
+
+        assert!(!store.save_if_alive(rec("note-1")));
+        assert!(store.get("note-1").is_none());
+        assert!(!store.touched, "refused save must not dirty the store");
+
+        assert!(store.save_if_alive(rec("note-2")));
+        assert!(store.get("note-2").is_some());
+        assert!(store.touched);
     }
 }
