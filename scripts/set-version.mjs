@@ -23,12 +23,19 @@ if (!/^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/.test(version)) {
 
 const edited = [];
 
+function writeJsonPreservingEol(fullPath, rawText, json) {
+  const eol = rawText.includes("\r\n") ? "\r\n" : "\n";
+  const serialized = `${JSON.stringify(json, null, 2)}\n`.replace(/\n/g, eol);
+  writeFileSync(fullPath, serialized);
+}
+
 for (const file of ["package.json", "src-tauri/tauri.conf.json"]) {
   const full = join(root, file);
-  const json = JSON.parse(readFileSync(full, "utf8"));
+  const raw = readFileSync(full, "utf8");
+  const json = JSON.parse(raw);
   if (json.version === version) continue;
   json.version = version;
-  writeFileSync(full, `${JSON.stringify(json, null, 2)}\n`);
+  writeJsonPreservingEol(full, raw, json);
   edited.push(file);
 }
 
@@ -45,7 +52,8 @@ if (next !== cargo) {
 
 const lockJsonFile = "package-lock.json";
 const lockJsonPath = join(root, lockJsonFile);
-const lockJson = JSON.parse(readFileSync(lockJsonPath, "utf8"));
+const lockJsonRaw = readFileSync(lockJsonPath, "utf8");
+const lockJson = JSON.parse(lockJsonRaw);
 let lockJsonChanged = false;
 if (lockJson.version !== version) {
   lockJson.version = version;
@@ -56,7 +64,7 @@ if (lockJson.packages?.[""] && lockJson.packages[""].version !== version) {
   lockJsonChanged = true;
 }
 if (lockJsonChanged) {
-  writeFileSync(lockJsonPath, `${JSON.stringify(lockJson, null, 2)}\n`);
+  writeJsonPreservingEol(lockJsonPath, lockJsonRaw, lockJson);
   edited.push(lockJsonFile);
 }
 

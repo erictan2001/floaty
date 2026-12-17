@@ -82,14 +82,20 @@ check, different reader: [Releasing an update](#releasing-an-update).
 
 ## Releasing
 
-A tag is the release. Write the version down once, tag it, push:
+A tag is the release. Preview or cut one locally in a single command with `scripts/release.mjs`:
 
 ```powershell
-node scripts/set-version.mjs 0.4.0   # package.json, package-lock.json, tauri.conf.json, Cargo.toml, Cargo.lock
-git commit -am "chore(release): 0.4.0"
-git tag v0.4.0
-git push origin main --tags
+npm run release -- minor --dry-run   # preview version bump, changelog roll, commit, and tag
+npm run release -- minor             # or patch / major / 0.4.0 / 0.4.0-rc.1
+git push origin main --tags          # publish when ready
 ```
+
+`npm run release` checks for a clean `main` branch, bumps all five version/lock files
+(`package.json`, `package-lock.json`, `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml`,
+`src-tauri/Cargo.lock`) via `scripts/set-version.mjs` (preserving CRLF/LF endings), rolls
+`## Unreleased` in [CHANGELOG.md](../CHANGELOG.md) into `## <version> - YYYY-MM-DD` for
+stable releases, runs `npm run lint`, and creates `chore(release): v<version>` plus an
+annotated `v<version>` tag without auto-pushing.
 
 Those five files are the only ones that carry a version, and the release workflow also
 writes the tag version into its checkout before building and runs `sync-main-version`

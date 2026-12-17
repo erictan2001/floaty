@@ -27,7 +27,7 @@
  */
 
 import { execFileSync } from "node:child_process";
-import { readFileSync, writeFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -101,26 +101,8 @@ if (order < 0) {
   console.log(`sync-main-version: main states ${current}; writing ${version} (from ${tag})`);
 }
 
-// set-version.mjs re-serialises the two JSON files with `JSON.stringify`, which emits
-// `\n`. package.json and src-tauri/tauri.conf.json are checked in with CRLF — this is a
-// Windows app and there is no .gitattributes saying otherwise — so committing its output
-// would rewrite every line of both files to change one. Note each file's own line endings
-// now and put them back after, so the bump commit is one changed line per file.
-// (Cargo.toml is edited by regex and keeps its endings; it is LF anyway.)
-const JSON_FILES = ["package.json", "package-lock.json", "src-tauri/tauri.conf.json"];
-const crlf = new Map(
-  JSON_FILES.map((file) => [file, readFileSync(join(root, file), "utf8").includes("\r\n")]),
-);
-
+// set-version.mjs preserves each file's existing LF/CRLF line endings directly.
 execFileSync(process.execPath, [join(root, "scripts", "set-version.mjs"), version], {
   cwd: root,
   stdio: "inherit",
 });
-
-for (const file of JSON_FILES) {
-  const path = join(root, file);
-  const text = readFileSync(path, "utf8");
-  if (crlf.get(file) && !text.includes("\r\n")) {
-    writeFileSync(path, text.replace(/\n/g, "\r\n"));
-  }
-}

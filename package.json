@@ -49,6 +49,7 @@
     "verify:show-desktop": "node verify/show-desktop.mjs",
     "verify:trail-page": "node verify/trail-page.mjs",
     "check:examples": "node scripts/check-examples.mjs",
+    "release": "node scripts/release.mjs",
     "sync:version": "node scripts/sync-main-version.mjs",
     "test": "vitest run",
     "check:version": "node scripts/check-version.mjs"
