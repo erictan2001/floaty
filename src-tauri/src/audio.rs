@@ -718,12 +718,9 @@ impl Fft {
                 (self.re[i] * self.re[i] + self.im[i] * self.im[i]).sqrt() / (n as f32 * 0.25);
         }
         // dB -> 0..1 with a -70dB floor, then smooth attack/release per band
-        for (b, (lo, hi)) in self.edges.clone().into_iter().enumerate() {
-            let mut sum = 0.0;
+        for (b, &(lo, hi)) in self.edges.iter().enumerate() {
             let count = (hi - lo).max(1) as f32;
-            for i in lo..hi {
-                sum += self.mag[i];
-            }
+            let sum: f32 = self.mag[lo..hi].iter().sum();
             let amp = sum / count;
             let db = 20.0 * (amp + 1e-9).log10();
             let norm = ((db + 70.0) / 70.0).clamp(0.0, 1.0);
