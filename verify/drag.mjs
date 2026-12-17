@@ -220,17 +220,19 @@ if (app.sessions.length < 2) {
       (await overlays(app.port)).length >= 2 ? true : null,
     )
     .catch(() => undefined);
-  if (app.sessions.length < 2) {
-    const found = app.sessions.length;
+  const current = await overlays(app.port);
+  if (current.length < 2) {
+    const found = current.length;
     await skip(
       `needs two desktop overlays on port ${port}, found ${found} — this desktop ` +
         `has ${found === 1 ? "one screen" : `no running app on ${port}`}`,
     );
   }
-  // The one thing the runtime cannot do for itself: a session for a window the app made
-  // after it counted the pages. Pushed onto the app's own list, so the indices `drawnBy`
-  // hands back keep naming the screens the survey found them on.
-  app.sessions.push(await Session.open(app.port, "#/overlay", 1));
+  // Open sessions for any overlay windows the app created after initial attach so the
+  // indices `drawnBy` hands back match the screens the survey inspects.
+  while (app.sessions.length < current.length) {
+    app.sessions.push(await Session.open(app.port, "#/overlay", app.sessions.length));
+  }
 }
 
 // The records the probe found the desktop with, so "it left the world as it found it" is a

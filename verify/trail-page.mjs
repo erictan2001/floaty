@@ -33,7 +33,7 @@
  */
 
 import path from "node:path";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { freePort, launchChrome } from "./cdp.mjs";
 import { App, probe } from "./runtime.mjs";
@@ -66,9 +66,10 @@ const stubFor = (entry) => `(() => {
   const SCREEN = { x: 0, y: 0, w: ${SCREEN.w}, h: ${SCREEN.h} };
   const plugin = (id, extra) => Object.assign({
     id, name: id, description: id, enabled: true, default_size: [268, 182],
+    min_size: [160, 120], max_size: [900, 700],
     resizable: true, desktop_item: null, add_label: "+ " + id, layout_priority: 7,
     source: "installed", entry: null, version: "1.0.0", author: "floaty",
-    api_version: 2, trusted: true,
+    api_version: 2, sources: [], local_services: [], trusted: true,
   }, extra || {});
   // The panel under test, and the only record there is.
   let panel = { id: ${JSON.stringify(ID)}, kind: "trail", x: ${HOME.x}, y: ${HOME.y},
@@ -87,8 +88,8 @@ const stubFor = (entry) => `(() => {
         live2d_root: "", files_root: "", disabled: [], stay_on_desktop: true,
         start_on_boot: false, animated_ratio: 100, animation_mode: "wave",
         float_amplitude: 6, float_period: 10, float_spread: 10, confirm_remove: false,
-        viz_gain: 1, viz_fps: 30, sysmon_interval: 1000, icon_pipeline: 4,
-        palette_shortcut: "Ctrl+Alt+F9", plugin_trust: {},
+        viz_gain: 1, viz_fps: 30, sysmon_interval: 1000, palette_shortcut: "Ctrl+Alt+F9",
+        hide_in_fullscreen: true, quiet_when_idle: true, idle_minutes: 10, root_confirmed: true,
       };
       case "floaty_monitors": return [{ x: 0, y: 0, w: SCREEN.w, h: SCREEN.h, scale: 1, primary: true }];
       case "floaty_overlay_area": return {
@@ -165,9 +166,25 @@ const where = (m) =>
 
 let vite;
 let chrome;
+const stopVite = () => {
+  if (!vite || vite.killed || !vite.pid) return;
+  if (process.platform === "win32") {
+    try {
+      spawnSync("taskkill", ["/F", "/T", "/PID", String(vite.pid)], { stdio: "ignore" });
+      return;
+    } catch {
+      /* fall through */
+    }
+  }
+  try {
+    vite.kill();
+  } catch {
+    /* already gone */
+  }
+};
 try {
   const devPort = await freePort(1421);
-  vite = spawn("npm", ["run", "dev", "--", "--port", String(devPort), "--strictPort", "--force"], {
+  vite = spawn(`npm run dev -- --port ${devPort} --strictPort --force`, {
     cwd,
     shell: true,
     stdio: "ignore",
@@ -200,24 +217,36 @@ try {
   });
 
   // Wait for the thing being measured, never for a stopwatch: a fixed delay after
-  // `Page.navigate` measures a half-loaded page.
-  const mounted = await page
-    .until(
-      "the trail panel to mount",
-      async () => {
-        const m = await read();
-        return m?.mounted && m.panelShown ? m : null;
-      },
-      { timeout: 45 },
-    )
-    .catch((e) => e.last);
+  // `Page.navigate` measures a half-loaded page. On a cold `--force` Vite start the very
+  // first navigation can stall while Vite finishes pre-bundling deps, so retry once.
+  const waitMount = (timeout) =>
+    page
+      .until(
+        "the trail panel to mount",
+        async () => {
+          const m = await read();
+          return m?.mounted && m.panelShown ? m : null;
+        },
+        { timeout },
+      )
+      .catch((e) => e.last);
+  let mounted = await waitMount(30);
+  if (!mounted?.panelShown) {
+    await chrome.session.send("Page.navigate", {
+      url: `${base}/index.html?run=${Date.now()}&retry=1#/overlay`,
+    });
+    mounted = await waitMount(30);
+  }
   check(!!mounted?.panelShown, "the trail panel mounted and drew itself", mounted ? "yes" : "no");
   if (!mounted?.panelShown) {
-    const log = await chrome.session
-      .evaluate("return (window.__LOG__ ?? []).slice(-6)")
+    const diag = await chrome.session
+      .evaluate(
+        "return { ready: document.readyState, calls: window.__CALLS__ ?? [], log: (window.__LOG__ ?? []).slice(-6) }",
+      )
       .catch(() => null);
-    if (log) console.log(`       the page logged: ${JSON.stringify(log)}`);
-    await finish(chrome.stop, () => vite.kill());
+    console.log(`       page diag: ${JSON.stringify(diag)}`);
+    console.log(`       page errors: ${JSON.stringify(page.takeErrors())}`);
+    await finish(chrome.stop, stopVite);
   }
 
   /** Press one of the panel's buttons, by its label. */
@@ -404,5 +433,5 @@ try {
   console.error(`  FAIL ${err?.stack ?? err}`);
   check(false, "the probe ran to the end", String(err?.message ?? err));
 } finally {
-  await finish(chrome?.stop, () => vite?.kill());
+  await finish(chrome?.stop, stopVite);
 }

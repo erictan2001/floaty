@@ -15,12 +15,11 @@
  */
 import { APP_PORT } from "./cdp.mjs";
 import { attach, flag, probe } from "./runtime.mjs";
-import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { writeFileSync, rmSync } from "node:fs";
 import { deflateSync } from "node:zlib";
-import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 
-const port = Number(flag("port", process.argv[3] ?? APP_PORT));
+const port = Number(flag("port", process.argv[2] ?? APP_PORT));
 const { check, skip, finish } = probe("image-thumbnail");
 const app = await attach({ port }).catch((e) => skip(e.message));
 
@@ -97,7 +96,7 @@ const CASES = [
   { name: "over-cap-tall.png", w: 300, h: 600, colour: [230, 180, 30] },
 ];
 
-const dir = mkdtempSync(join(tmpdir(), "floaty-image-probe-"));
+const createdFiles = [];
 const added = [];
 try {
   const settings = await app.invoke("floaty_get_settings");
@@ -105,19 +104,21 @@ try {
   if (!root) {
     skip("files_root is not configured");
   }
-  for (const [i, c] of CASES.entries()) {
+  for (const c of CASES) {
     const file = join(root, c.name);
     writeFileSync(file, makePng(c.w, c.h, c.colour));
+    createdFiles.push(file);
     try {
       await app.invoke("floaty_sync_files", { root });
-      const rec = (await app.invoke("floaty_list")).find(
-        (r) => basename(r.data?.target ?? "") === c.name,
-      );
+      const records = await app.invoke("floaty_list");
+      const paths = await Promise.all(records.map((r) => app.pathOf(r)));
+      const idx = paths.findIndex((p) => basename(p) === c.name);
+      const rec = idx >= 0 ? records[idx] : null;
       if (!rec) throw new Error("the sync left no floatie for it");
       // The record comes back without an icon: resolution is lazy, and this is the call that
       // does it — the same one a widget makes when it mounts.
       const icon = await app.invoke("floaty_icon", { id: rec.id });
-      added.push({ ...c, id: rec.id, target: rec.data.target, icon: icon ?? "" });
+      added.push({ ...c, id: rec.id, target: paths[idx], icon: icon ?? "" });
     } catch (e) {
       check(false, `${c.name}: could not be synced onto the desktop — ${e}`);
     }
@@ -186,11 +187,16 @@ try {
   }
 } finally {
   // Leave the desktop as it was found. These records exist only to prove the point.
-  for (const { id, target } of added) {
+  for (const { id } of added) {
     await app.invoke("floaty_delete", { id }).catch(() => {});
-    rmSync(target, { force: true });
   }
-  rmSync(dir, { recursive: true, force: true });
+  for (const file of createdFiles) {
+    try {
+      rmSync(file, { force: true });
+    } catch {
+      /* best effort */
+    }
+  }
   await app.close();
 }
 finish();

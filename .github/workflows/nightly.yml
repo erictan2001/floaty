@@ -156,23 +156,19 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           WORKFLOW: nightly.yml
           REPO: ${{ github.repository }}
-          # The commit `checks` and `installer` will check out.
+          RUN_ID: ${{ github.run_id }}
+          # The commit `nightly-checks` and `installer` will check out.
           SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
 
-          echo "  this night is for ${SHA:0:9}"
+          echo "  this night is for ${SHA:0:9} (run ${RUN_ID})"
 
-          # A member of the run list, or empty. `gh` does the extraction (it carries its own
-          # jq) so this step needs nothing but git and the tool it is already using. One value
-          # per line, unquoted: `@csv` would wrap each in quotes and force the comparison
-          # below to know about them, and one commit per line is what `grep -x` wants anyway.
-          #
-          # One page of runs: enough for any plausible gap between nights, and if it is ever
-          # not, this fails *open* — an unknown commit is run again, never skipped.
+          # Exclude the current run and ignore in-progress/incomplete runs so a scheduled
+          # run never matches its own head_sha or skips because a previous run aborted.
           seen=$(gh api -X GET "repos/${REPO}/actions/workflows/${WORKFLOW}/runs" \
                    -f event=schedule -F per_page=100 \
-                   --jq '.workflow_runs[].head_sha' \
+                   --jq ".workflow_runs[] | select(.id != ${RUN_ID} and .status == \"completed\") | .head_sha" \
                    2>/dev/null || true)
           if [ -z "$seen" ]; then
             echo "::notice::could not read this workflow's run list, so nothing is known to have run — checking tonight"
@@ -207,8 +203,9 @@ jobs:
           echo "fresh=true" >> "$GITHUB_OUTPUT"
 
   # The headless half of "everything the pull-request tier does not": the whole test suite, and
-  # the app probes, invoked and reported honestly.
-  checks:
+  # the app probes, invoked and reported honestly. Named `nightly-checks` rather than `checks`
+  # so branch protection required checks never collide with `ci.yml`'s `checks` job.
+  nightly-checks:
     # Windows only, matching the app: the shell verbs, the Recycle Bin, WASAPI loopback and the
     # desktop-layer window policy are all Win32.
     needs: fresh
@@ -260,23 +257,6 @@ jobs:
         working-directory: src-tauri
         run: cargo test
 
-      # Only on request, and only useful where there is a desktop. The wait is bounded and a
-      # failure to come up is a warning, not an error: the probes below then report the absence
-      # themselves, which is the honest reading of "there was no app to check".
-      - name: start the app, when asked
-        if: ${{ inputs.start_app }}
-        shell: bash
-        env:
-          # A store that has never answered the first-run question blocks the overlay
-          # (ADR 0004), so every running-app probe below would read as a failure. The
-          # answer comes from the environment and not the store, so this leaves the
-          # install unanswered - a stranger still gets the screen.
-          FLOATY_ROOT_CONFIRMED: "1"
-        run: |
-          npm run tauri dev > app.log 2>&1 &
-          node verify/app-ready.mjs --port 9222 --timeout 600 \
-            || echo "::warning::the app did not come up on 9222 — the probes below will say so themselves"
-
       # The three page probes: everything in `verify/` that needs only a dev server and
       # its own headless Chrome. `verify:trail-page` starts its own server, so the two that
       # do not share one here. `ci.yml` already runs `panes` and `palette` on every pull
@@ -308,27 +288,79 @@ jobs:
         run: tail -50 dev-server.log 2>/dev/null || true
 
       # One step, because a background process does not survive into the next one, and because
-      # the verdicts belong together in one summary.
-      - name: the probes that need the running app
+      # the verdicts belong together in one summary. Isolated Fixture probes run first while
+      # port 9222 is free; then, if `start_app` was requested, the shared app is started in this
+      # same step (with a cleanup trap) for the attach-mode probes.
+      - name: the probes that need a desktop or running app
         shell: bash
+        env:
+          START_APP: ${{ inputs.start_app }}
+          FLOATY_ROOT_CONFIRMED: "1"
         run: |
           echo "| probe | verdict | needs |" >> "$GITHUB_STEP_SUMMARY"
           echo "| --- | --- | --- |" >> "$GITHUB_STEP_SUMMARY"
-
-          # The gate, before any probe is read. `app-ready` exits 2 when there is no live page on
-          # the port, which is the difference between "there is no app" and "the app is wrong" —
-          # of the eight exit 1 when they cannot open the port at all (see the note at the top
-          # of this file), and that must not be mistaken for a failed check.
-          app_up=0
-          if node verify/app-ready.mjs --port 9222 --want 1 --timeout 30; then
-            app_up=1
-          fi
 
           pass=0
           skip=0
           fail=0
 
-          run_probe() {
+          run_fixture_probe() {
+            script="$1"
+            needs="$2"
+            log="probe-${script//:/-}.log"
+            npm run "$script" > "$log" 2>&1
+            code=$?
+            case "$code" in
+              0)
+                pass=$((pass + 1))
+                verdict="pass"
+                ;;
+              2)
+                skip=$((skip + 1))
+                verdict="skipped (exit 2)"
+                ;;
+              *)
+                fail=$((fail + 1))
+                verdict="FAILED (exit $code)"
+                ;;
+            esac
+            echo "$verdict  $script — $needs"
+            echo "| \`$script\` | $verdict | $needs |" >> "$GITHUB_STEP_SUMMARY"
+            echo "::group::$script ($verdict)"
+            cat "$log"
+            echo "::endgroup::"
+          }
+
+          # Isolated Fixture probes manage their own Floaty process on port 9222 and exit 2
+          # when the environment lacks a desktop shell or required monitor layout.
+          run_fixture_probe verify:show-desktop "isolated fixture, free desktop and Windows shell"
+          run_fixture_probe verify:redo         "isolated fixture and real disk"
+          run_fixture_probe verify:drag         "isolated fixture and two screens"
+          run_fixture_probe verify:presence     "isolated fixture, two screens and a free desktop"
+
+          app_pid=""
+          cleanup_app() {
+            if [ -n "$app_pid" ]; then
+              kill "$app_pid" 2>/dev/null || true
+            fi
+          }
+          trap cleanup_app EXIT
+
+          if [ "$START_APP" = "true" ]; then
+            npm run tauri dev > app.log 2>&1 &
+            app_pid=$!
+            node verify/app-ready.mjs --port 9222 --want 1 --timeout 600 \
+              || echo "::warning::the app did not come up on 9222 — the attach probes below will say so themselves"
+          fi
+
+          # The gate for attach-mode probes. `app-ready` exits 2 when there is no live page on
+          # the port, so exit 1 is only treated as a failure when a live app actually answered.
+          app_up=0
+          if node verify/app-ready.mjs --port 9222 --want 1 --timeout 30; then
+            app_up=1
+          fi
+
+          run_attach_probe() {
             script="$1"
             needs="$2"
             log="probe-${script//:/-}.log"
@@ -360,26 +392,21 @@ jobs:
             echo "::endgroup::"
           }
 
-          run_probe verify:app         "the running app on port 9222"
-          run_probe verify:arrangement "the running app on port 9222"
-          run_probe verify:image-thumbnail "the running app on port 9222"
-          run_probe verify:drag        "the running app and two screens"
-          run_probe verify:presence    "the running app, two screens and a free desktop"
-          run_probe verify:redo        "the running app and a file floatie to merge"
-          run_probe verify:stranded     "the running app and a panel floatie to strand"
-          run_probe verify:panel-drag   "the running app and a panel floatie to drag"
-          run_probe verify:show-desktop "isolated fixture, free desktop and Windows shell"
+          run_attach_probe verify:app             "the running app on port 9222"
+          run_attach_probe verify:arrangement     "the running app on port 9222"
+          run_attach_probe verify:image-thumbnail "the running app on port 9222"
+          run_attach_probe verify:stranded        "the running app and a panel floatie to strand"
+          run_attach_probe verify:panel-drag      "the running app and a panel floatie to drag"
 
           echo "probes: $pass passed, $skip skipped, $fail failed (app on port 9222: $([ "$app_up" = 1 ] && echo yes || echo no))" >> "$GITHUB_STEP_SUMMARY"
 
           if [ "$fail" -gt 0 ]; then
-            echo "::error::$fail app probe(s) ran against the app and it failed them — see the logs above"
+            echo "::error::$fail probe(s) failed — see the logs above"
             exit 1
           fi
           if [ "$app_up" = 0 ]; then
-            echo "no app on the debug port, so none of the eight could be probed. That is expected"
-            echo "here — a hosted runner has no desktop to put an app on, the same reason ci.yml"
-            echo "keeps verify:app out of the pull-request tier. Dispatch this workflow with"
+            echo "no app on the debug port, so the attach probes were skipped. That is expected"
+            echo "on a hosted runner without a desktop. Dispatch this workflow with"
             echo "start_app: true from a runner that has a desktop to run them for real."
           fi
 

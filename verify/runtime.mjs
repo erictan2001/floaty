@@ -238,7 +238,7 @@ export class App {
   /**
    * Where one floatie is, as `[x, y]`, or null when there is no such record.
    *
-   * The record owns a floatie's position (CONTEXT.md: the record is the position, the
+   * The record owns a floatie's position (`docs/ARCHITECTURE.md`: the record is the position, the
    * slot is a view), so this asks the record list rather than the pixels — the read
    * every drag probe used to hand-roll.
    */
@@ -415,6 +415,7 @@ export class Fixture {
     dir,
     files = ["alpha.txt", "beta.txt"],
     dirs = ["sub"],
+    records = [],
     shortcut = "Ctrl+Alt+F9",
   } = {}) {
     if (!dir) throw new Error("verify: a fixture needs a dir");
@@ -447,7 +448,7 @@ export class Fixture {
         2,
       ),
     );
-    fs.writeFileSync(path.join(data, "floaty-store.json"), "[]");
+    fs.writeFileSync(path.join(data, "floaty-store.json"), JSON.stringify(records, null, 2));
     return new Fixture({ dir, data, root, files, dirs });
   }
 

@@ -11,6 +11,9 @@
 // The release workflow runs this with the version from the pushed tag.
 
 import { readFileSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+
+const root = resolve(import.meta.dirname, "..");
 
 const version = (process.argv[2] ?? "").trim();
 if (!/^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/.test(version)) {
@@ -21,25 +24,28 @@ if (!/^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/.test(version)) {
 const edited = [];
 
 for (const file of ["package.json", "src-tauri/tauri.conf.json"]) {
-  const json = JSON.parse(readFileSync(file, "utf8"));
+  const full = join(root, file);
+  const json = JSON.parse(readFileSync(full, "utf8"));
   if (json.version === version) continue;
   json.version = version;
-  writeFileSync(file, `${JSON.stringify(json, null, 2)}\n`);
+  writeFileSync(full, `${JSON.stringify(json, null, 2)}\n`);
   edited.push(file);
 }
 
 // Only the package's own version: the first one, which is above every [section]
 // (a dependency's version line lives inside a section and is indented).
 const cargoFile = "src-tauri/Cargo.toml";
-const cargo = readFileSync(cargoFile, "utf8");
-const next = cargo.replace(/^version = ".*"$/m, `version = "${version}"`);
+const cargoPath = join(root, cargoFile);
+const cargo = readFileSync(cargoPath, "utf8");
+const next = cargo.replace(/^version = ".*"(\r?)$/m, `version = "${version}"$1`);
 if (next !== cargo) {
-  writeFileSync(cargoFile, next);
+  writeFileSync(cargoPath, next);
   edited.push(cargoFile);
 }
 
 const lockJsonFile = "package-lock.json";
-const lockJson = JSON.parse(readFileSync(lockJsonFile, "utf8"));
+const lockJsonPath = join(root, lockJsonFile);
+const lockJson = JSON.parse(readFileSync(lockJsonPath, "utf8"));
 let lockJsonChanged = false;
 if (lockJson.version !== version) {
   lockJson.version = version;
@@ -50,18 +56,19 @@ if (lockJson.packages?.[""] && lockJson.packages[""].version !== version) {
   lockJsonChanged = true;
 }
 if (lockJsonChanged) {
-  writeFileSync(lockJsonFile, `${JSON.stringify(lockJson, null, 2)}\n`);
+  writeFileSync(lockJsonPath, `${JSON.stringify(lockJson, null, 2)}\n`);
   edited.push(lockJsonFile);
 }
 
 const cargoLockFile = "src-tauri/Cargo.lock";
-const cargoLock = readFileSync(cargoLockFile, "utf8");
+const cargoLockPath = join(root, cargoLockFile);
+const cargoLock = readFileSync(cargoLockPath, "utf8");
 const nextCargoLock = cargoLock.replace(
   /(^\[\[package\]\]\r?\nname = "floaty"\r?\nversion = ")[^"]+(")/m,
   `$1${version}$2`,
 );
 if (nextCargoLock !== cargoLock) {
-  writeFileSync(cargoLockFile, nextCargoLock);
+  writeFileSync(cargoLockPath, nextCargoLock);
   edited.push(cargoLockFile);
 }
 

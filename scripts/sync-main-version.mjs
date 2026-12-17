@@ -42,15 +42,41 @@ if (!/^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/.test(version)) {
   process.exit(1);
 }
 
-/** The numeric triple, which is all this repo's versions are. */
-function core(v) {
-  return v.split(/[-+]/)[0].split(".").map(Number);
+/** Parse core numeric triple and optional SemVer 2.0 prerelease identifiers. */
+function parseVersion(v) {
+  const withoutBuild = v.split("+")[0];
+  const dash = withoutBuild.indexOf("-");
+  const corePart = dash === -1 ? withoutBuild : withoutBuild.slice(0, dash);
+  const prePart = dash === -1 ? "" : withoutBuild.slice(dash + 1);
+  return {
+    core: corePart.split(".").map(Number),
+    pre: prePart ? prePart.split(".") : [],
+  };
 }
 
 function compare(a, b) {
-  const [x, y] = [core(a), core(b)];
+  const va = parseVersion(a);
+  const vb = parseVersion(b);
   for (let i = 0; i < 3; i += 1) {
-    if (x[i] !== y[i]) return x[i] < y[i] ? -1 : 1;
+    if (va.core[i] !== vb.core[i]) return va.core[i] < vb.core[i] ? -1 : 1;
+  }
+  // SemVer 2.0: a normal version has higher precedence than a pre-release version.
+  if (va.pre.length === 0 && vb.pre.length === 0) return 0;
+  if (va.pre.length === 0) return 1;
+  if (vb.pre.length === 0) return -1;
+  const len = Math.max(va.pre.length, vb.pre.length);
+  for (let i = 0; i < len; i += 1) {
+    const x = va.pre[i];
+    const y = vb.pre[i];
+    if (x === undefined) return -1;
+    if (y === undefined) return 1;
+    if (x === y) continue;
+    const xNum = /^\d+$/.test(x);
+    const yNum = /^\d+$/.test(y);
+    if (xNum && yNum) return Number(x) < Number(y) ? -1 : 1;
+    if (xNum) return -1;
+    if (yNum) return 1;
+    return x < y ? -1 : 1;
   }
   return 0;
 }
@@ -81,7 +107,7 @@ if (order < 0) {
 // would rewrite every line of both files to change one. Note each file's own line endings
 // now and put them back after, so the bump commit is one changed line per file.
 // (Cargo.toml is edited by regex and keeps its endings; it is LF anyway.)
-const JSON_FILES = ["package.json", "src-tauri/tauri.conf.json"];
+const JSON_FILES = ["package.json", "package-lock.json", "src-tauri/tauri.conf.json"];
 const crlf = new Map(
   JSON_FILES.map((file) => [file, readFileSync(join(root, file), "utf8").includes("\r\n")]),
 );

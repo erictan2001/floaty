@@ -18,7 +18,7 @@
  *   the log and from disk.
  */
 
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import { createServer } from "node:net";
 import os from "node:os";
@@ -93,10 +93,18 @@ export class Session {
       socket.addEventListener("error", reject, { once: true });
     });
     const session = new Session(socket);
+    const failAll = (reason) => {
+      for (const [, entry] of session.pending) {
+        entry.reject(new Error(reason));
+      }
+      session.pending.clear();
+    };
+    socket.addEventListener("close", () => failAll("CDP WebSocket closed"));
+    socket.addEventListener("error", () => failAll("CDP WebSocket error"));
     socket.addEventListener("message", (event) => {
       const message = JSON.parse(event.data);
       if (message.id && session.pending.has(message.id)) {
-        session.pending.get(message.id)(message);
+        session.pending.get(message.id).resolve(message);
         session.pending.delete(message.id);
         return;
       }
@@ -126,9 +134,19 @@ export class Session {
   }
 
   send(method, params = {}) {
+    if (this.socket.readyState !== WebSocket.OPEN) {
+      return Promise.reject(new Error(`${method}: CDP WebSocket is not open`));
+    }
     const id = this.nextId++;
-    this.socket.send(JSON.stringify({ id, method, params }));
-    return new Promise((resolve) => this.pending.set(id, resolve)).then((message) => {
+    return new Promise((resolve, reject) => {
+      this.pending.set(id, { resolve, reject });
+      try {
+        this.socket.send(JSON.stringify({ id, method, params }));
+      } catch (err) {
+        this.pending.delete(id);
+        reject(err);
+      }
+    }).then((message) => {
       if (message.error) throw new Error(`${method}: ${JSON.stringify(message.error)}`);
       return message.result;
     });
@@ -316,12 +334,29 @@ export async function launchChrome({ port, window = "520,900", inject } = {}) {
     /* a previous run's folder is still open; Chrome will reuse it */
   }
   const candidates = [
+    process.env.CHROME_PATH ?? "",
     "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
     "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe",
-    process.env.CHROME_PATH ?? "",
   ].filter(Boolean);
   const chrome = candidates.find((p) => fs.existsSync(p));
   if (!chrome) throw new Error("verify: no chrome.exe found (set CHROME_PATH)");
+
+  const killTree = (proc) => {
+    if (!proc || proc.killed || !proc.pid) return;
+    if (process.platform === "win32") {
+      try {
+        spawnSync("taskkill", ["/F", "/T", "/PID", String(proc.pid)], { stdio: "ignore" });
+        return;
+      } catch {
+        /* fall back to proc.kill() */
+      }
+    }
+    try {
+      proc.kill();
+    } catch {
+      /* already gone */
+    }
+  };
 
   const child = spawn(
     chrome,
@@ -348,7 +383,7 @@ export async function launchChrome({ port, window = "520,900", inject } = {}) {
     }
   }
   if (!ready) {
-    child.kill();
+    killTree(child);
     throw new Error("verify: chrome never opened its debug port");
   }
 
@@ -357,14 +392,13 @@ export async function launchChrome({ port, window = "520,900", inject } = {}) {
   return {
     session,
     port,
-    port,
     stop() {
       try {
         session.close();
       } catch {
         /* already gone */
       }
-      child.kill();
+      killTree(child);
       try {
         fs.rmSync(profile, { recursive: true, force: true });
       } catch {

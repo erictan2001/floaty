@@ -258,7 +258,11 @@ const killExt = () => {
 
 process.on("exit", () => {
   killExt();
-  fixture.remove();
+  try {
+    fixture.remove();
+  } catch {
+    /* best effort */
+  }
 });
 
 const inspectState = (overlayHwnd, extHwnd, fx, fy, ex, ey) => {
@@ -534,6 +538,7 @@ try {
   );
 
   runPs(`[FloatyDesktopProbe]::ShellVerb('UndoMinimizeALL')`);
+  minimizedDesktop = false;
   await wait(400);
 
   const errors = app

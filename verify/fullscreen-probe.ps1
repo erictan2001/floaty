@@ -1,4 +1,4 @@
-# A borderless window covering one screen exactly, to test the presence rule.
+﻿# A borderless window covering one screen exactly, to test the presence rule.
 #
 # Per-monitor DPI aware on purpose: without it the coordinates are virtualised (a 2880x1920
 # screen reports 1440x960) and the window would not actually cover the screen, so the rule
@@ -25,7 +25,9 @@ Add-Type -AssemblyName System.Windows.Forms
 # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4, before any window exists
 [void][FsProbe]::SetProcessDpiAwarenessContext([IntPtr](-4))
 
-$status = Join-Path $env:TEMP "floaty-probe\probe-status.txt"
+$probeDir = Join-Path $env:TEMP "floaty-probe"
+New-Item -ItemType Directory -Force -Path $probeDir | Out-Null
+$status = Join-Path $probeDir "probe-status.txt"
 "pid=$PID starting" | Set-Content -Path $status -Encoding ascii
 
 $screens = [System.Windows.Forms.Screen]::AllScreens
@@ -70,14 +72,19 @@ for ($i = 0; $i -lt 20; $i++) {
   Start-Sleep -Milliseconds 150
   if ([FsProbe]::GetForegroundWindow() -eq $h) { $got = $true; break }
 }
+$vscreen = [System.Windows.Forms.SystemInformation]::VirtualScreen
+$cx = $bounds.X + [int]($bounds.Width / 2)
+$cy = $bounds.Y + [int]($bounds.Height / 2)
+$nx = [int]([Math]::Round((($cx - $vscreen.Left) * 65535.0) / [Math]::Max(1, $vscreen.Width - 1)))
+$ny = [int]([Math]::Round((($cy - $vscreen.Top) * 65535.0) / [Math]::Max(1, $vscreen.Height - 1)))
+
 if (-not $got) {
   # Still refused: the foreground lock is per-process and only real input to *this* window
   # releases it. A click on the probe itself is that input — it lands on a topmost window
   # covering the screen, so nothing else can receive it.
   [void][FsProbe]::BringWindowToTop($h)
-  $cx = $bounds.X + [int]($bounds.Width / 2)
-  $cy = $bounds.Y + [int]($bounds.Height / 2)
-  [FsProbe]::mouse_event(0x8000, $cx, $cy, 0, [UIntPtr]::Zero)   # MOVE | ABSOLUTE
+  # MOUSEEVENTF_MOVE (0x0001) | MOUSEEVENTF_VIRTUALDESK (0x4000) | MOUSEEVENTF_ABSOLUTE (0x8000)
+  [FsProbe]::mouse_event(0xC001, $nx, $ny, 0, [UIntPtr]::Zero)
   Start-Sleep -Milliseconds 60
   [FsProbe]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)       # LEFTDOWN
   [FsProbe]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)       # LEFTUP
@@ -105,7 +112,7 @@ for ($i = 0; $i -lt 20; $i++) {
   if ([FsProbe]::GetForegroundWindow() -ne $h) {
     [void][FsProbe]::SetForegroundWindow($h)
     if ([FsProbe]::GetForegroundWindow() -ne $h) {
-      [FsProbe]::mouse_event(0x8000, $cx, $cy, 0, [UIntPtr]::Zero)
+      [FsProbe]::mouse_event(0xC001, $nx, $ny, 0, [UIntPtr]::Zero)
       Start-Sleep -Milliseconds 40
       [FsProbe]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
       [FsProbe]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)

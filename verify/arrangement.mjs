@@ -35,14 +35,28 @@ const SETTLE_MS = 3000;
 /** The watch ticks twice a second, and a tick lands after the window, not on it. */
 const TICK_SLACK_MS = 1200;
 
-const port = Number(flag("port", process.argv[3] ?? APP_PORT));
+const port = Number(flag("port", process.argv[2] ?? APP_PORT));
 const { check, skip, finish } = probe("arrangement");
 const app = await attach({ port }).catch((error) => skip(error.message));
 
-/** The log's millisecond stamp, as a number that subtracts. */
+/** The log's millisecond stamp, supporting both [YYYY-MM-DD HH:MM:SS.mmm] and [HH:MM:SS.mmm]. */
 const stamp = (line) => {
+  const full = /^\[(\d{4}-\d{2}-\d{2})[ T](\d+):(\d+):(\d+)\.(\d+)\]/.exec(line.trim());
+  if (full) {
+    const parsed = Date.parse(`${full[1]}T${full[2]}:${full[3]}:${full[4]}.${full[5]}Z`);
+    if (Number.isFinite(parsed)) return parsed;
+  }
   const m = /^\[(\d+):(\d+):(\d+)\.(\d+)\]/.exec(line.trim());
   return m ? (+m[1] * 3600 + +m[2] * 60 + +m[3]) * 1000 + +m[4] : null;
+};
+/** Signed-safe elapsed ms between two stamps, handling midnight wrap for HH:MM:SS.mmm logs. */
+const elapsedMs = (later, earlier) => {
+  const a = stamp(earlier);
+  const b = stamp(later);
+  if (a === null || b === null) return null;
+  let diff = b - a;
+  if (diff < -43_200_000) diff += 86_400_000;
+  return diff;
 };
 const saying = (lines, needle) => lines.filter((l) => l.includes(needle));
 
@@ -79,95 +93,101 @@ const sendDisplayChange = (w, h) => {
   };
 };
 
-// The shape the desktop is really in, so the message carries the truth: a probe that lies
-// about the shape is testing a display change that did not happen.
-const monitors = await app.monitors();
-if (!monitors.length) skip("the app reports no monitors");
-const w = Math.round(Math.max(...monitors.map((m) => m.x + m.w)));
-const h = Math.round(Math.max(...monitors.map((m) => m.y + m.h)));
-console.log(`arrangement: ${monitors.length} monitor(s), desktop ${w}x${h}`);
+try {
+  // The shape the desktop is really in, so the message carries the truth: a probe that lies
+  // about the shape is testing a display change that did not happen.
+  const monitors = await app.monitors();
+  if (!monitors.length) skip("the app reports no monitors");
+  const w = Math.round(Math.max(...monitors.map((m) => m.x + m.w)));
+  const h = Math.round(Math.max(...monitors.map((m) => m.y + m.h)));
+  console.log(`arrangement: ${monitors.length} monitor(s), desktop ${w}x${h}`);
 
-const before = await app.logLines(400);
-const changesBefore = saying(before, "arrangement changed").length;
-const settledBefore =
-  saying(before, "settled, nothing to bring back").length + saying(before, "brought ").length;
+  const before = await app.logLines(400);
+  const changesBefore = saying(before, "arrangement changed").length;
 
-// One change is one job and the app debounces a burst, so a message sent less than two
-// seconds after the last real change is swallowed — send again rather than reading that as
-// an app that never reacted.
-let reported = [];
-for (let attempt = 1; attempt <= 3 && !reported.length; attempt += 1) {
-  const sent = sendDisplayChange(w, h);
-  if (!sent.ok)
-    skip(`could not send WM_DISPLAYCHANGE (${sent.stderr || sent.stdout || "no output"})`);
-  await app
-    .until(
-      "the app to report the arrangement change",
-      async () => saying(await app.logLines(400), "arrangement changed")[changesBefore] ?? null,
-      { timeout: 4, every: 100 },
-    )
-    .then((line) => {
-      reported = [line];
-      console.log(`  sent (attempt ${attempt}): ${line.trim()}`);
-    })
-    .catch(() => console.log(`  attempt ${attempt}: the app did not report it`));
+  // One change is one job and the app debounces a burst, so a message sent less than two
+  // seconds after the last real change is swallowed — send again rather than reading that as
+  // an app that never reacted.
+  let reported = [];
+  for (let attempt = 1; attempt <= 3 && !reported.length; attempt += 1) {
+    const sent = sendDisplayChange(w, h);
+    if (!sent.ok)
+      skip(`could not send WM_DISPLAYCHANGE (${sent.stderr || sent.stdout || "no output"})`);
+    await app
+      .until(
+        "the app to report the arrangement change",
+        async () => saying(await app.logLines(400), "arrangement changed")[changesBefore] ?? null,
+        { timeout: 4, every: 100 },
+      )
+      .then((line) => {
+        reported = [line];
+        console.log(`  sent (attempt ${attempt}): ${line.trim()}`);
+      })
+      .catch(() => console.log(`  attempt ${attempt}: the app did not report it`));
+  }
+  check(reported.length > 0, "the app heard the display change");
+
+  // The refit is this report's, not one from an earlier change in the same log.
+  const refit = reported[0]
+    ? (await app.logLines(400))
+        .filter((l) => l.includes("the desktop is now"))
+        .find((l) => (elapsedMs(l, reported[0]) ?? -1) >= 0)
+    : undefined;
+  console.log(`  refit:  ${refit?.trim() ?? "never said"}`);
+  check(!!refit, "the windows and pages were refitted at once");
+  // The refit is the half that cannot wait: it is what the report is *for*.
+  if (refit && reported[0]) {
+    const gap = elapsedMs(refit, reported[0]) ?? -1;
+    console.log(`  the refit followed the report by ${gap}ms`);
+    check(gap >= 0 && gap < 1000, "the refit did not wait for anything");
+  }
+
+  // And then the rearrangement, which does wait. The app says so either way it goes: a
+  // re-home that brings nothing back used to say nothing at all, which made "rearranged for
+  // and found whole" read exactly like "never looked at".
+  let settled = null;
+  if (reported[0]) {
+    await app
+      .until(
+        "the desktop to be rearranged for the settled shape",
+        async () => {
+          const lines = await app.logLines(400);
+          const said = saying(lines, "settled, nothing to bring back")
+            .concat(saying(lines, "brought "))
+            .filter((l) => (elapsedMs(l, reported[0]) ?? -1) >= 0);
+          return said[0] ?? null;
+        },
+        { timeout: (SETTLE_MS + TICK_SLACK_MS + 6000) / 1000, every: 200 },
+      )
+      .then((line) => {
+        settled = line;
+      })
+      .catch(() => null);
+  }
+  console.log(`  settled: ${settled?.trim() ?? "nothing was ever rearranged for"}`);
+  check(!!settled, "the settled shape was rearranged for");
+
+  // The claim in one number: the shape stood still for the settle window first. Pre-fix this
+  // is a few milliseconds — the report itself is the rearrangement.
+  if (settled && reported[0]) {
+    const wait = elapsedMs(settled, reported[0]) ?? -1;
+    console.log(`  the rearrangement waited ${wait}ms after the report`);
+    check(wait >= SETTLE_MS, `waited the settle window, not ${wait}ms`);
+    check(wait <= SETTLE_MS + TICK_SLACK_MS + 2000, `and did not wait longer than that`);
+  }
+
+  // The floaties themselves: whatever the log says, nothing may have been moved by this. The
+  // desktop was already the shape it is in, so a rearrangement over it has no work to do.
+  const moved = reported[0]
+    ? saying(await app.logLines(400), "brought ").filter(
+        (l) => (elapsedMs(l, reported[0]) ?? -1) >= 0,
+      )
+    : [];
+  if (moved.length) {
+    console.log(`  note: the rearrangement moved floaties — ${moved[moved.length - 1].trim()}`);
+    console.log("        (legitimate if the desktop really did have something off a screen)");
+  }
+} finally {
+  await app.close();
 }
-check(reported.length > 0, "the app heard the display change");
-
-// The refit is this report's, not one from an earlier change in the same log.
-const refit = (await app.logLines(400))
-  .filter((l) => l.includes("the desktop is now"))
-  .find((l) => (stamp(l) ?? 0) >= (stamp(reported[0]) ?? 0));
-console.log(`  refit:  ${refit?.trim() ?? "never said"}`);
-check(!!refit, "the windows and pages were refitted at once");
-// The refit is the half that cannot wait: it is what the report is *for*.
-if (refit && reported[0]) {
-  const gap = (stamp(refit) ?? 0) - (stamp(reported[0]) ?? 0);
-  console.log(`  the refit followed the report by ${gap}ms`);
-  check(gap >= 0 && gap < 1000, "the refit did not wait for anything");
-}
-
-// And then the rearrangement, which does wait. The app says so either way it goes: a
-// re-home that brings nothing back used to say nothing at all, which made "rearranged for
-// and found whole" read exactly like "never looked at".
-let settled = null;
-await app
-  .until(
-    "the desktop to be rearranged for the settled shape",
-    async () => {
-      const lines = await app.logLines(400);
-      const said = saying(lines, "settled, nothing to bring back")
-        .concat(saying(lines, "brought "))
-        .filter((l) => (stamp(l) ?? 0) >= (stamp(reported[0]) ?? 0));
-      return said[0] ?? null;
-    },
-    { timeout: (SETTLE_MS + TICK_SLACK_MS + 6000) / 1000, every: 200 },
-  )
-  .then((line) => {
-    settled = line;
-  })
-  .catch(() => null);
-console.log(`  settled: ${settled?.trim() ?? "nothing was ever rearranged for"}`);
-check(!!settled, "the settled shape was rearranged for");
-
-// The claim in one number: the shape stood still for the settle window first. Pre-fix this
-// is a few milliseconds — the report itself is the rearrangement.
-if (settled && reported[0]) {
-  const wait = (stamp(settled) ?? 0) - (stamp(reported[0]) ?? 0);
-  console.log(`  the rearrangement waited ${wait}ms after the report`);
-  check(wait >= SETTLE_MS, `waited the settle window, not ${wait}ms`);
-  check(wait <= SETTLE_MS + TICK_SLACK_MS + 2000, `and did not wait longer than that`);
-}
-
-// The floaties themselves: whatever the log says, nothing may have been moved by this. The
-// desktop was already the shape it is in, so a rearrangement over it has no work to do.
-const moved = saying(await app.logLines(400), "brought ").filter(
-  (l) => (stamp(l) ?? 0) >= (stamp(reported[0]) ?? 0),
-);
-if (moved.length) {
-  console.log(`  note: the rearrangement moved floaties — ${moved[moved.length - 1].trim()}`);
-  console.log("        (legitimate if the desktop really did have something off a screen)");
-}
-
-await app.close();
-finish();
+await finish();

@@ -92,7 +92,7 @@ jobs:
     timeout-minutes: 90
 
     strategy:
-      fail-fast: false
+      fail-fast: true
       # Serialised on purpose. tauri-action does not overwrite the feed: it downloads the
       # `latest.json` already on the release, keeps its `platforms`, and adds this build's
       # entry to them. That only accumulates if the legs run one after the other — in
@@ -150,6 +150,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         with:
+          components: rustfmt, clippy
           # The runner is ARM64 and so is the target, so nothing is cross-compiled here.
           # It is named anyway: the build must not depend on what the runner happens to
           # default to.
@@ -181,11 +182,12 @@ jobs:
           echo "version: \`$version\` (from $TAG)" >> "$GITHUB_STEP_SUMMARY"
 
       # The same guards the build runs.
-      - name: check plugins, version, formatting, types, and unit tests
+      - name: check plugins, version, contracts, formatting, types, and unit tests
         run: |
           npm run check:plugins
           npm run check:examples
           npm run check:version
+          npm run check:contracts
           npm run format:check
           npx tsc --noEmit
           npm test
@@ -197,6 +199,7 @@ jobs:
 
       - name: rust lint and tests
         run: |
+          cargo fmt --manifest-path src-tauri/Cargo.toml --check
           cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
           cargo test --manifest-path src-tauri/Cargo.toml
 
@@ -229,7 +232,7 @@ jobs:
           # way, and `/releases/latest` keeps serving the previous release until the
           # guards have passed.
           releaseDraft: true
-          prerelease: false
+          prerelease: ${{ contains(github.event.inputs.tag || github.ref_name, '-') }}
           # The updater feed. tauri-action writes `latest.json` out of the bundles it
           # built and attaches it, with their `.sig` files, to this release — which is
           # what `plugins > updater > endpoints` in the config downloads. Without it the
@@ -290,6 +293,7 @@ jobs:
       # bytes. A release that fails this is never published — it stays a draft, which is
       # the withdrawal the ADR asks for, without anyone having to do it by hand.
       - name: check the feed on the draft before it is published
+        if: matrix.publish != 'true'
         shell: bash
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -302,10 +306,10 @@ jobs:
             --require-platforms "$PLATFORMS"
 
       # The only thing in this workflow that makes a release public, on the last leg only.
-      # It runs the whole check again — both architectures this time, so a half feed can
-      # never go out — and publishes only if every one of them passes, so what goes public
-      # is exactly what was just checked.
-      - name: publish the release
+      # It checks both architectures in the feed and publishes only if every check passes,
+      # so what goes public is exactly what was just verified (without downloading every
+      # asset twice on the same leg).
+      - name: check the full feed and publish the release
         if: matrix.publish == 'true'
         shell: bash
         env:
@@ -329,6 +333,7 @@ jobs:
   # touches main. It runs once per release, not on a push.
   sync-main-version:
     needs: windows
+    if: "!contains(github.event.inputs.tag || github.ref_name, '-')"
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -357,13 +362,14 @@ jobs:
           TAG: ${{ github.event.inputs.tag || github.ref_name }}
         run: |
           version="${TAG#v}"
-          if git diff --quiet -- package.json src-tauri/tauri.conf.json src-tauri/Cargo.toml; then
+          files=(package.json package-lock.json src-tauri/tauri.conf.json src-tauri/Cargo.toml src-tauri/Cargo.lock)
+          if git diff --quiet -- "${files[@]}"; then
             echo "no version change for $version — nothing to push"
             exit 0
           fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add package.json src-tauri/tauri.conf.json src-tauri/Cargo.toml
+          git add "${files[@]}"
           git commit -m "chore(release): main states $version"
           # main can move between the checkout and here. Rebase on what is actually there and
           # retry rather than leaving the bump behind; the version lines are the only thing

@@ -38,7 +38,14 @@ const { skip, finish, problems } = probe("presence");
 // in the console codepage and dies on the first dash it does not recognise.
 const PROBE = fileURLToPath(new URL("./fullscreen-probe.ps1", import.meta.url));
 
-const fixture = Fixture.create({ dir: join(os.tmpdir(), `floaty-presence-${process.pid}`) });
+const fixture = Fixture.create({
+  dir: join(os.tmpdir(), `floaty-presence-${process.pid}`),
+  // Seed a visualizer widget so the shared audio capture actually starts and can be
+  // verified across per-screen hide and machine-quiet pause/resume transitions.
+  records: [
+    { id: "visualizer-probe-1", kind: "visualizer", x: 120, y: 120, data: { w: 260, h: 110 } },
+  ],
+});
 
 const app = await launch({ fixture, cwd: resolve(import.meta.dirname, ".."), port }).catch(
   (error) => skip(error.message),
@@ -48,7 +55,13 @@ const app = await launch({ fixture, cwd: resolve(import.meta.dirname, ".."), por
 // one that stops the app has to run first — remove the folder while the app is still writing
 // and it is back a moment later, with a fresh log in it.
 process.on("exit", () => {
-  if (!keepOpen) fixture.remove();
+  if (!keepOpen) {
+    try {
+      fixture.remove();
+    } catch {
+      /* best effort */
+    }
+  }
 });
 
 /** Whether the shared audio capture is up — the thing a per-screen answer must not break. */
@@ -206,6 +219,12 @@ if (alreadyHidden.length) {
       "close it and run this again",
   );
 }
+// Wait for the seeded visualizer to spin up the shared WASAPI loopback capture.
+await app
+  .until("visualizer audio capture to start", async () => ((await audioRunning()) ? true : null), {
+    timeout: 8,
+  })
+  .catch(() => null);
 
 // One screen at a time, in the order the app labels them.
 for (const [index, label] of layers.entries()) {

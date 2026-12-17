@@ -51,8 +51,10 @@ export const STUB = `(() => {
   let nextCb = 1;
   const plugin = (id, name, extra) => Object.assign({
     id, name, description: name + " description", enabled: true, default_size: [200, 140],
+    min_size: [100, 80], max_size: [900, 700],
     resizable: true, desktop_item: null, add_label: "+ " + id, layout_priority: 10,
-    source: "builtin", entry: null, version: "", author: "", api_version: 2, trusted: true,
+    source: "builtin", entry: null, version: "", author: "", api_version: 2,
+    sources: [], local_services: [], trusted: true,
   }, extra || {});
   const widget = (id, kind, data) => ({ id, kind, x: 40, y: 60, data: data || {} });
   let scenes = [
@@ -65,8 +67,8 @@ export const STUB = `(() => {
     live2d_root: "", files_root: "C:\\\\Users\\\\erict\\\\OneDrive\\\\Desktop", disabled: [],
     stay_on_desktop: true, start_on_boot: false, animated_ratio: 100, animation_mode: "wave",
     float_amplitude: 6, float_period: 10, float_spread: 10, confirm_remove: true,
-    viz_gain: 1, viz_fps: 30, sysmon_interval: 1000, icon_pipeline: 4, palette_shortcut: "Ctrl+Alt+Space",
-    plugin_trust: {},
+    viz_gain: 1, viz_fps: 30, sysmon_interval: 1000, palette_shortcut: "Ctrl+Alt+Space",
+    hide_in_fullscreen: true, quiet_when_idle: true, idle_minutes: 10, root_confirmed: true,
   };
   const answer = async (cmd, args) => {
     switch (cmd) {
@@ -289,7 +291,7 @@ const session = app.page(0);
  * are "done". Failing that, wait for the host at all (an empty pane is a real
  * result, and the caller reports it as one).
  */
-async function drawUntil(hash, { timeout = 20 } = {}) {
+async function drawUntil(hash, url, { timeout = 30 } = {}) {
   const drawn = async () => {
     const state = await session
       .evaluate(
@@ -300,15 +302,23 @@ async function drawUntil(hash, { timeout = 20 } = {}) {
            return {
              drawn: groups > 0 || text.length > 40,
              hash: location.hash,
+             calls: (window.__CALLS__ ?? []).length,
            };
          })()`,
       )
       .catch(() => null);
     return state?.drawn && state.hash === hash ? state : null;
   };
-  // Giving up is a result, not a crash: a pane that never drew is what the caller
-  // reports, and it is already saying so.
-  return (await app.until(`${hash} to be drawn`, drawn, { timeout }).catch(drawn)) ?? false;
+  const first = (await app.until(`${hash} to be drawn`, drawn, { timeout }).catch(drawn)) ?? false;
+  if (first && first.drawn) return first;
+  if (url) {
+    // Cold Vite startup can drop or stall the very first navigation while optimizing deps.
+    await session.send("Page.navigate", { url: `${url.split("#")[0]}&retry=1${hash}` });
+    return (
+      (await app.until(`${hash} to be drawn (retry)`, drawn, { timeout }).catch(drawn)) ?? false
+    );
+  }
+  return first;
 }
 
 try {
@@ -316,15 +326,16 @@ try {
     // A query as well as the hash: `Page.navigate` between two urls that differ
     // only after `#` is a *same-document* navigation, so the pane would never be
     // rebuilt and the probe would measure the previous one.
+    const paneUrl = `${base}/settings.html?pane=${pane}#/${pane}`;
     await session.send("Page.navigate", {
-      url: `${base}/settings.html?pane=${pane}#/${pane}`,
+      url: paneUrl,
     });
     // Wait for the pane to *be* drawn, not for a stopwatch. A fixed delay measures
     // half-loaded pages: right after the module graph is re-transformed by the dev
     // server, four panes were once reported as "drew nothing" with no console error
     // and no invoke — the truth was that the probe looked too early, which is the
     // one way a probe teaches you to ignore it.
-    await drawUntil(`#/${pane}`);
+    await drawUntil(`#/${pane}`, paneUrl);
     const measured = await session.evaluate(MEASURE);
     const errors = app.takeErrors();
     if (shiny) {

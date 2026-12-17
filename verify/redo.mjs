@@ -169,7 +169,7 @@ check(
 );
 
 // ---- a new action makes the future unreachable ---------------------------------------
-await app.tryInvoke("floaty_undo_checkpoint", { label: "redo-probe", restore: [] });
+await app.invoke("floaty_undo_checkpoint", { label: "redo-probe", ids: [file.id] });
 check(
   (await settled((s) => s.redo_depth === 0, "a new action to clear what was left to redo")) !==
     null,

@@ -263,20 +263,21 @@ async function apiJson(url, token, what) {
  * is certain to return one — it is also what tauri-action itself searches.
  */
 async function findRelease(api, repo, tag, token) {
-  const releases = await apiJson(
-    `${api}/repos/${repo}/releases?per_page=100`,
-    token,
-    `${repo} releases`,
-  );
-  const found = releases.find((release) => release.tag_name === tag);
-  if (!found) {
-    throw new Error(
-      `no release for ${tag} (looked through ${releases.length} releases: ${
-        releases.map((release) => release.tag_name).join(", ") || "none"
-      })`,
+  const seen = [];
+  for (let page = 1; page <= 10; page += 1) {
+    const releases = await apiJson(
+      `${api}/repos/${repo}/releases?per_page=100&page=${page}`,
+      token,
+      `${repo} releases (page ${page})`,
     );
+    const found = releases.find((release) => release.tag_name === tag);
+    if (found) return found;
+    seen.push(...releases.map((release) => release.tag_name));
+    if (releases.length < 100) break;
   }
-  return found;
+  throw new Error(
+    `no release for ${tag} (looked through ${seen.length} releases: ${seen.join(", ") || "none"})`,
+  );
 }
 
 async function downloadAsset(api, repo, asset, token) {
@@ -811,7 +812,7 @@ async function main() {
   let release = null;
   if (options.releaseJson) {
     release = JSON.parse(readFileSync(options.releaseJson, "utf8"));
-  } else if (options.repo && !options.manifest) {
+  } else if (options.repo) {
     try {
       release = await findRelease(api, options.repo, tag, token);
     } catch (error) {

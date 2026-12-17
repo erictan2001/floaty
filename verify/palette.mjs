@@ -318,35 +318,35 @@ try {
   const opened = await session.evaluate(MEASURE);
   console.log(`     ${JSON.stringify(opened.calls.map((c) => c.cmd))}`);
   check(
-    "the palette opened on a focused search box",
     opened.input === "" && opened.focused,
+    "the palette opened on a focused search box",
     `value=${JSON.stringify(opened.input)} focused=${opened.focused} ` +
       `page=${settled.ready} stub=${settled.stubbed ? "in place" : "MISSING"}`,
   );
   check(
-    `an empty query draws every stubbed hit, in the backend's order (${HITS.length})`,
     opened.titles.join(" | ") === HITS.map((h) => h.title).join(" | "),
+    `an empty query draws every stubbed hit, in the backend's order (${HITS.length})`,
     opened.titles.join(" | "),
   );
   check(
-    "the first ask was the empty query",
     lastSearch(opened)?.args?.query === "",
+    "the first ask was the empty query",
     JSON.stringify(lastSearch(opened) ?? null),
   );
   check(
-    "the first row starts selected",
     opened.selected === 0 && opened.marked === 1,
+    "the first row starts selected",
     `selected=${opened.selected} marked=${opened.marked}`,
   );
   check(
-    "an icon is drawn as an image and a missing one as a letter tile",
     opened.icons === HITS.filter((h) => h.icon).length &&
       opened.letters === HITS.filter((h) => !h.icon).length,
+    "an icon is drawn as an image and a missing one as a letter tile",
     `icons=${opened.icons} letters=${opened.letters}`,
   );
   check(
-    "the page never overflows its window, the list is what scrolls",
     opened.overflowX <= 0 && opened.overflowY <= 0 && opened.listScrolls,
+    "the page never overflows its window, the list is what scrolls",
     `x=${opened.overflowX} y=${opened.overflowY} list=${
       opened.listScrolls ? "scrolls" : "does not scroll"
     }`,
@@ -360,17 +360,17 @@ try {
   await press("arrowdown");
   const down = await after("ArrowDown to move the highlight down", (v) => v.selected === 1);
   check(
-    "ArrowDown selects the row below",
     down.selected === 1 && down.marked === 1 && down.titles[down.selected] === HITS[1].title,
+    "ArrowDown selects the row below",
     `selected=${down.selected} marked=${down.marked}`,
   );
-  check("the selected row is inside the list", down.inView);
+  check(down.inView, "the selected row is inside the list");
 
   await press("arrowup");
   const up = await after("ArrowUp to move the highlight back up", (v) => v.selected === 0);
   check(
-    "ArrowUp selects the row above",
     up.selected === 0 && up.marked === 1,
+    "ArrowUp selects the row above",
     `selected=${up.selected} marked=${up.marked}`,
   );
 
@@ -381,39 +381,39 @@ try {
   await session.send("Input.insertText", { text: "zzz" });
   const nothing = await after("an answer with no rows left to draw", (v) => v.titles.length === 0);
   check(
-    "a query the backend has nothing for leaves the list empty",
     nothing.titles.length === 0 && nothing.selected === -1,
+    "a query the backend has nothing for leaves the list empty",
     `rows=${nothing.titles.length} selected=${nothing.selected}`,
   );
   check(
-    "the empty list says so rather than throwing",
     (nothing.empty ?? "").includes("nothing matches"),
+    "the empty list says so rather than throwing",
     JSON.stringify(nothing.empty),
   );
   check(
-    "the backend was asked for what was typed",
     lastSearch(nothing)?.args?.query === "zzz",
+    "the backend was asked for what was typed",
     JSON.stringify(lastSearch(nothing)?.args ?? null),
   );
   const whileSearching = app.takeErrors();
-  check("nothing threw while searching", whileSearching.length === 0, whileSearching.join(" | "));
+  check(whileSearching.length === 0, "nothing threw while searching", whileSearching.join(" | "));
 
   await press("ctrl+a");
   await session.send("Input.insertText", { text: "arc" });
   const narrowed = await after("the narrower query's rows to draw", (v) => v.titles.length > 0);
   check(
-    "typing a narrower query narrows the list",
     narrowed.titles.join(" | ") === "Arc",
+    "typing a narrower query narrows the list",
     `input=${JSON.stringify(narrowed.input)} rows=${narrowed.titles.join(" | ")}`,
   );
   check(
-    "the search call carried the query, not an older one",
     lastSearch(narrowed)?.args?.query === "arc",
+    "the search call carried the query, not an older one",
     JSON.stringify(lastSearch(narrowed)?.args ?? null),
   );
   check(
-    "the narrowed list keeps exactly one row selected",
     narrowed.selected === 0 && narrowed.marked === 1,
+    "the narrowed list keeps exactly one row selected",
     `selected=${narrowed.selected} marked=${narrowed.marked}`,
   );
 
@@ -429,19 +429,19 @@ try {
     (v) => v.input === "" && v.titles.length > 0,
   );
   check(
-    "summoning the palette shows every row again without typing",
     summoned.input === "" && summoned.titles.join(" | ") === HITS.map((h) => h.title).join(" | "),
+    "summoning the palette shows every row again without typing",
     `fired=${fired} input=${JSON.stringify(summoned.input)} rows=${summoned.titles.length}`,
   );
   check(
-    "the summon asked the backend for the empty query again",
     lastSearch(summoned)?.args?.query === "" &&
       of(summoned, "floaty_palette_search").length > of(narrowed, "floaty_palette_search").length,
+    "the summon asked the backend for the empty query again",
     JSON.stringify(lastSearch(summoned)?.args ?? null),
   );
   check(
-    "the summoned list starts on its first row, focused",
     summoned.selected === 0 && summoned.marked === 1 && summoned.focused,
+    "the summoned list starts on its first row, focused",
     `selected=${summoned.selected} marked=${summoned.marked} focused=${summoned.focused}`,
   );
 
@@ -457,13 +457,13 @@ try {
     (v) => of(v, "floaty_palette_run").length > 0,
   );
   const run = of(ran, "floaty_palette_run").at(-1);
-  check("Enter runs a hit", run !== undefined, "floaty_palette_run was never invoked");
+  check(run !== undefined, "Enter runs a hit", "floaty_palette_run was never invoked");
   check(
-    "the hit it runs is the selected row",
     run?.args?.hit?.title === "Arc" && run?.args?.hit?.kind === "app",
+    "the hit it runs is the selected row",
     JSON.stringify(run?.args?.hit ?? null),
   );
-  check("the input is cleared after a run", ran.input === "", `value=${JSON.stringify(ran.input)}`);
+  check(ran.input === "", "the input is cleared after a run", `value=${JSON.stringify(ran.input)}`);
 
   // Command mode: > tidy
   await press("ctrl+a");
@@ -472,8 +472,8 @@ try {
     v.titles.includes("> tidy"),
   );
   check(
-    "typing > tidy displays the tidy command row",
     tidyDrawn.titles[0] === "> tidy",
+    "typing > tidy displays the tidy command row",
     tidyDrawn.titles.join(" | "),
   );
   await press("enter");
@@ -483,10 +483,10 @@ try {
   );
   const tidyRunCall = of(tidyRan, "floaty_palette_run").at(-1);
   check(
-    "Enter on > tidy runs typed action payload",
     tidyRunCall?.args?.hit?.kind === "command" &&
       tidyRunCall?.args?.hit?.command?.kind === "tidy" &&
       tidyRunCall?.args?.hit?.command?.payload === undefined,
+    "Enter on > tidy runs typed action payload",
     JSON.stringify(tidyRunCall?.args?.hit ?? null),
   );
 
@@ -497,8 +497,8 @@ try {
     v.titles.includes("> note test"),
   );
   check(
-    "typing > note test displays the note command row",
     noteDrawn.titles[0] === "> note test",
+    "typing > note test displays the note command row",
     noteDrawn.titles.join(" | "),
   );
   await press("enter");
@@ -508,10 +508,10 @@ try {
   );
   const noteRunCall = of(noteRan, "floaty_palette_run").at(-1);
   check(
-    "Enter on > note test passes typed action payload with exact text",
     noteRunCall?.args?.hit?.kind === "command" &&
       noteRunCall?.args?.hit?.command?.kind === "note" &&
       noteRunCall?.args?.hit?.command?.payload === "test",
+    "Enter on > note test passes typed action payload with exact text",
     JSON.stringify(noteRunCall?.args?.hit ?? null),
   );
 
@@ -522,8 +522,8 @@ try {
     v.titles.includes("> scene Work"),
   );
   check(
-    "typing > scene Work displays resolved scene row",
     sceneDrawn.titles[0] === "> scene Work",
+    "typing > scene Work displays resolved scene row",
     sceneDrawn.titles.join(" | "),
   );
   await press("enter");
@@ -533,10 +533,10 @@ try {
   );
   const sceneRunCall = of(sceneRan, "floaty_palette_run").at(-1);
   check(
-    "Enter on > scene Work passes resolved scene id payload",
     sceneRunCall?.args?.hit?.kind === "command" &&
       sceneRunCall?.args?.hit?.command?.kind === "scene_apply" &&
       sceneRunCall?.args?.hit?.command?.payload === "scene-1",
+    "Enter on > scene Work passes resolved scene id payload",
     JSON.stringify(sceneRunCall?.args?.hit ?? null),
   );
 
@@ -547,8 +547,8 @@ try {
     v.titles.includes("> focus"),
   );
   check(
-    "typing > focus displays the focus command row",
     focusDrawn.titles[0] === "> focus",
+    "typing > focus displays the focus command row",
     focusDrawn.titles.join(" | "),
   );
   await press("enter");
@@ -558,10 +558,10 @@ try {
   );
   const focusRunCall = of(focusRan, "floaty_palette_run").at(-1);
   check(
-    "Enter on > focus runs the default focus_start action",
     focusRunCall?.args?.hit?.kind === "command" &&
       focusRunCall?.args?.hit?.command?.kind === "focus_start" &&
       focusRunCall?.args?.hit?.command?.payload === undefined,
+    "Enter on > focus runs the default focus_start action",
     JSON.stringify(focusRunCall?.args?.hit ?? null),
   );
 
@@ -572,8 +572,8 @@ try {
     v.titles.includes("> focus 10"),
   );
   check(
-    "typing > focus 10 displays the minute row",
     focus10Drawn.titles[0] === "> focus 10",
+    "typing > focus 10 displays the minute row",
     focus10Drawn.titles.join(" | "),
   );
   await press("enter");
@@ -583,10 +583,10 @@ try {
   );
   const focus10Call = of(focus10Ran, "floaty_palette_run").at(-1);
   check(
-    "Enter on > focus 10 passes 10 minutes as the action payload",
     focus10Call?.args?.hit?.kind === "command" &&
       focus10Call?.args?.hit?.command?.kind === "focus_start" &&
       focus10Call?.args?.hit?.command?.payload === "10",
+    "Enter on > focus 10 passes 10 minutes as the action payload",
     JSON.stringify(focus10Call?.args?.hit ?? null),
   );
 
@@ -597,8 +597,8 @@ try {
     v.titles.includes("> focus pause"),
   );
   check(
-    "typing > focus pause displays the pause row",
     pauseDrawn.titles[0] === "> focus pause",
+    "typing > focus pause displays the pause row",
     pauseDrawn.titles.join(" | "),
   );
   await press("enter");
@@ -608,8 +608,8 @@ try {
   );
   const pauseCall = of(pauseRan, "floaty_palette_run").at(-1);
   check(
-    "Enter on > focus pause runs focus_pause",
     pauseCall?.args?.hit?.command?.kind === "focus_pause",
+    "Enter on > focus pause runs focus_pause",
     JSON.stringify(pauseCall?.args?.hit ?? null),
   );
 
@@ -620,8 +620,8 @@ try {
     v.titles.includes("> focus stop"),
   );
   check(
-    "typing > focus stop displays the stop row",
     stopDrawn.titles[0] === "> focus stop",
+    "typing > focus stop displays the stop row",
     stopDrawn.titles.join(" | "),
   );
   await press("enter");
@@ -631,8 +631,8 @@ try {
   );
   const stopCall = of(stopRan, "floaty_palette_run").at(-1);
   check(
-    "Enter on > focus stop runs focus_stop",
     stopCall?.args?.hit?.command?.kind === "focus_stop",
+    "Enter on > focus stop runs focus_stop",
     JSON.stringify(stopCall?.args?.hit ?? null),
   );
 
@@ -643,8 +643,8 @@ try {
     v.titles.includes("> bogus"),
   );
   check(
-    "unknown command displays error/usage row with command kind",
     bogusDrawn.titles[0] === "> bogus",
+    "unknown command displays error/usage row with command kind",
     bogusDrawn.titles.join(" | "),
   );
   await press("enter");
@@ -652,8 +652,8 @@ try {
     v.note.includes("this command row is not runnable"),
   );
   check(
-    "Enter on non-runnable command row surfaces error note without crashing",
     bogusNote.note.includes("this command row is not runnable"),
+    "Enter on non-runnable command row surfaces error note without crashing",
     JSON.stringify(bogusNote.note),
   );
 
@@ -663,16 +663,16 @@ try {
     (v) => of(v, "floaty_palette_hide").length >= 1,
   );
   check(
-    "Escape asks the window to hide",
     of(hid, "floaty_palette_hide").length >= 1,
+    "Escape asks the window to hide",
     JSON.stringify(hid.calls.map((c) => c.cmd)),
   );
 
   if (shiny) await app.shot(path.join(here, "out", "palette.png"));
   const leftOver = app.takeErrors();
   check(
-    "no console errors or exceptions for the whole run",
     leftOver.length === 0,
+    "no console errors or exceptions for the whole run",
     leftOver.join(" | "),
   );
 } finally {
