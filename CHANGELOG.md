@@ -16,10 +16,94 @@ The plugin API version is a different number with a policy of its own — see
   the native approval and install dialogs. `api.localService(name)` exposes `request`,
   widget-scoped SSE `stream` (`GET` and `POST`), and `openInBrowser` through Floaty's Rust
   loopback proxy with no redirects, no system proxy, and zero CSP relaxation.
+
+### Changed
+
+- **Plugin API version 5.** This build's surface adds `api.localService` and manifest
+  `localServices`. Older members are unchanged, and manifests that say 1, 2, 3 or 4 still load
+  with the surface they were written against.
+
+### Fixed
+
+- **New widgets no longer spawn on top of existing icons.** `seed_record_in_store` picks an
+  unobstructed grid slot on the primary monitor (`pick_free_spot`) when the default cascade
+  position overlaps an existing floatie.
+- **File moves and renames refuse to overwrite colliding names atomically.** `placement.rs`
+  uses Win32 `MoveFileExW` without `MOVEFILE_REPLACE_EXISTING` and retries with the next free
+  numbered name on concurrent collisions.
+- **Settings explains why a plugin update needs re-approval.** Plugins paused after an update
+  show the newly requested capabilities and a `re-approve plugin` action in **Settings →
+  Plugins**.
+- **Probe and release-feed resilience.** `verify/runtime.mjs` detects an already-running
+  `floaty.exe` or early exit immediately instead of waiting for a 240s timeout, and
+  `scripts/verify-updater-feed.mjs` retries transient network and 5xx responses and paginates
+  release lookups.
+- **Desktop overlay stays visible on Show Desktop and desktop clicks.** Anchors bottom
+  overlays above the active Win32 desktop host (`Progman`/`WorkerW`), strips
+  minimize/maximize/sysmenu frame bits, and re-anchors on Show Desktop or display changes.
+- **Start-on-boot no longer registers debug/fixture builds and auto-repairs stale paths.**
+  Debug builds, `target\debug` binaries, and `FLOATY_DATA_DIR` launches leave
+  `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Floaty` untouched, while release
+  launches verify and repair stale or unquoted paths.
+- **Approved plugins survive Floaty updates and same-privilege plugin updates.** Upgrades
+  unchanged legacy `"sha256:"` approvals into versioned capability grants (`sources`,
+  `localServices`, `desktopItem`, `author`), runs plugin discovery and reconciliation before
+  spawning overlays, and only prompts again on new capabilities, author changes, or downgrades.
+- **Security, Win32, concurrency, frontend, and CI hardening.** Enforced plugin command and
+  session scope isolation, added path-containment and symlink checks across file/icon/drag/paste
+  operations, serialized settings/store/focus/hit-region/updater state transitions, fixed Win32
+  subclass/COM/WASAPI/PDH/sleep-recovery edge cases, fixed idle quiet animation, cross-monitor
+  pointer drag and Live2D cursor mapping, fixed `verify/palette.mjs` assertion argument order,
+  and tightened CI/release workflows.
+
+## 0.3.3 - 2026-12-09
+
+### Fixed
+
+- **Fullscreen presence, multi-monitor palette, and sleep recovery reliability.** Presence
+  hiding no longer fights Show Desktop protection or triggers false occlusion repairs while a
+  fullscreen app is in front, audio capture pauses/resumes without corrupting widget
+  refcounts, the launcher palette opens centered on the pointer's monitor, stacked monitors
+  resolve accurately, and overlay rebuilds dispatch cleanly onto the main thread.
+- **Redo hotkey conflict, undo/file durability, and desktop parity.** Changed global redo from
+  `Ctrl+Shift+Z` to `Ctrl+Alt+Shift+Z`, serialized undo/redo off Tokio workers, made folder
+  renames and Explorer drops undoable, added crash recovery for Focus Flow motion settings,
+  resolved OneDrive Desktop redirection via `FOLDERID_Desktop`, and prevented Windows reserved
+  device names in renames.
+- **Widget lifecycle and accessibility fixes.** Fixed Live2D wheel-zoom boundary clamping,
+  visualizer `--viz-level` smoothing, clock slot scaling, `n/a` readout for unavailable GPUs,
+  sticky-note flush on dispose, ARIA combobox attributes in the launcher, and ARIA labels on
+  settings inputs.
+
+### Security
+
+- **Hardened capability boundaries, archives, shortcuts, and root pickers.** Replaced the
+  wildcard capability file with per-window manifests, switched `.lnk` creation and plugin ZIP
+  extraction from PowerShell to native Win32 COM and pure-Rust ZIP staging with streaming
+  SHA-256 verification, gated desktop/Live2D root changes and scans through native folder
+  dialogs, allowlisted `floaty_palette_run` and `floaty_undo_checkpoint` server-side,
+  expanded SSRF IPv4/IPv6 filtering, and documented proprietary Live2D runtimes in
+  `THIRD_PARTY_NOTICES.md`.
+
+## 0.3.2 - 2026-12-04
+
+### Added
+
 - **Plugin API 4: `api.style(id, css)`.** Installs a widget's CSS as a constructed
   stylesheet, which works in the installed build where `style-src 'self'` refuses a
   `<style>` element created by a script. Plugins that append `<style>` are still supported:
   the overlay adopts those styles, so an installed copy keeps its panel.
+
+### Changed
+
+- **Plugin API version 4.** This build's surface adds `api.style`. Version 3's `api.source`
+  and the older members are unchanged, and manifests that say 1, 2 or 3 still load with
+  the surface they were written against.
+
+## 0.3.1 - 2026-12-02
+
+### Added
+
 - **Scenes.** Save the current layout of the desktop under a name, then apply, update,
   rename or delete it in **Settings → Scenes** or with `> scene <name>`. A scene captures
   places, sizes, overlay layers and pinning only: it never touches notes, files, folders or
@@ -40,12 +124,6 @@ The plugin API version is a different number with a policy of its own — see
 
 ### Changed
 
-- **Plugin API version 5.** This build's surface adds `api.localService` and manifest
-  `localServices`. Older members are unchanged, and manifests that say 1, 2, 3 or 4 still load
-  with the surface they were written against.
-- **Plugin API version 4.** This build's surface adds `api.style`. Version 3's `api.source`
-  and the older members are unchanged, and manifests that say 1, 2 or 3 still load with
-  the surface they were written against.
 - **Plugin API version 3.** Version 3 added `api.source` and `sources`, and marks the
   `api.settings()` change from 0.2.0: `pet_speed` is no longer carried, and a plugin that read it gets
   `undefined`. Manifests that say 1 or 2 still load with the surface they were written
@@ -56,29 +134,6 @@ The plugin API version is a different number with a policy of its own — see
 
 ### Fixed
 
-- **New widgets no longer spawn on top of existing icons.** `seed_record_in_store` picks an
-  unobstructed grid slot on the primary monitor (`pick_free_spot`) when the default cascade
-  position overlaps an existing floatie.
-- **File moves and renames refuse to overwrite colliding names atomically.** `placement.rs`
-  uses Win32 `MoveFileExW` without `MOVEFILE_REPLACE_EXISTING` and retries with the next free
-  numbered name on concurrent collisions.
-- **Settings explains why a plugin update needs re-approval.** Plugins paused after an update
-  show the newly requested capabilities and a `re-approve plugin` action in **Settings →
-  Plugins**.
-- **Probe and release-feed resilience.** `verify/runtime.mjs` detects an already-running
-  `floaty.exe` or early exit immediately instead of waiting for a 240s timeout, and
-  `scripts/verify-updater-feed.mjs` retries transient network and 5xx responses.
-- **Desktop overlay stays visible on Show Desktop and desktop clicks.** Anchors bottom
-  overlays above the active Win32 desktop host (`Progman`/`WorkerW`), strips
-  minimize/maximize/sysmenu frame bits, and re-anchors on Show Desktop or display changes.
-- **Start-on-boot no longer registers debug/fixture builds and auto-repairs stale paths.**
-  Debug builds, `target\debug` binaries, and `FLOATY_DATA_DIR` launches leave
-  `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Floaty` untouched, while release
-  launches verify and repair stale or unquoted paths.
-- **Approved plugins survive Floaty updates and same-privilege plugin updates.** Upgrades
-  unchanged legacy `"sha256:"` approvals into versioned capability grants (`sources`,
-  `localServices`, `desktopItem`, `author`), runs plugin discovery and reconciliation before
-  spawning overlays, and only prompts again on new capabilities, author changes, or downgrades.
 - **Undo and redo reconcile the top overlay layer.** Undoing a scene apply that moved a
   floatie between the desktop layer and the always-on-top layer now rebuilds the right
   window; before, the wrong overlay window persisted.
@@ -101,20 +156,6 @@ The plugin API version is a different number with a policy of its own — see
 - **Tidy lays the icons around every other floatie on the desktop.** Notes, clocks, panels
   and pinned widgets, on either layer, keep their places and are counted as obstacles
   instead of being ignored while icons were stacked underneath them.
-- **Fullscreen presence, multi-monitor palette, and sleep recovery reliability.** Presence
-  hiding no longer fights Show Desktop protection or triggers false occlusion repairs while a
-  fullscreen app is in front, audio capture pauses/resumes without corrupting widget
-  refcounts, the launcher palette opens centered on the pointer's monitor, stacked monitors
-  resolve accurately, and overlay rebuilds dispatch cleanly onto the main thread.
-- **Redo hotkey conflict, undo/file durability, and desktop parity.** Changed global redo from
-  `Ctrl+Shift+Z` to `Ctrl+Alt+Shift+Z`, serialized undo/redo off Tokio workers, made folder
-  renames and Explorer drops undoable, added crash recovery for Focus Flow motion settings,
-  resolved OneDrive Desktop redirection via `FOLDERID_Desktop`, and prevented Windows reserved
-  device names in renames.
-- **Widget lifecycle and accessibility fixes.** Fixed Live2D wheel-zoom boundary clamping,
-  visualizer `--viz-level` smoothing, clock slot scaling, `n/a` readout for unavailable GPUs,
-  sticky-note flush on dispose, ARIA combobox attributes in the launcher, and ARIA labels on
-  settings inputs.
 
 ### Security
 
@@ -124,13 +165,6 @@ The plugin API version is a different number with a policy of its own — see
   folder. A save cannot change what a floatie launches. Floaty's windows cannot navigate to
   outside pages or open new windows. Listing a folder no longer widens what the webview may
   read: the static asset scope is `$APPDATA` and `$RESOURCE`.
-- **Hardened capability boundaries, archives, shortcuts, and root pickers.** Replaced the
-  wildcard capability file with per-window manifests, switched `.lnk` creation and plugin ZIP
-  extraction from PowerShell to native Win32 COM and pure-Rust ZIP staging with streaming
-  SHA-256 verification, gated desktop/Live2D root changes and scans through native folder
-  dialogs, allowlisted `floaty_palette_run` and `floaty_undo_checkpoint` server-side,
-  expanded SSRF IPv4/IPv6 filtering, and documented proprietary Live2D runtimes in
-  `THIRD_PARTY_NOTICES.md`.
 
 ## 0.3.0 - 2026-10-27
 
@@ -187,7 +221,7 @@ The plugin API version is a different number with a policy of its own — see
 
 - The unused `tauri-plugin-process` dependency.
 
-## 0.2.4 - 2026-10-26
+## 0.2.4 - 2026-10-26 (untagged; included in 0.3.0)
 
 ### Fixed
 
@@ -283,8 +317,8 @@ The release that made the desktop every screen, and the first with an updater.
 
 - Starting floaty with Windows is faster: launch is prioritised and the startup delay is
   gone.
-- The README was split into beginner docs — [Concepts](docs/CONCEPTS.md),
-  [Widgets](docs/WIDGETS.md), [Working on Floaty](docs/DEVELOPING.md).
+- The README was split into dedicated docs (`docs/CONCEPTS.md` and `docs/WIDGETS.md`, later
+  consolidated into [Architecture](docs/ARCHITECTURE.md), plus [Working on Floaty](docs/DEVELOPING.md)).
 - `lib.rs` was split into one module per section (9710 lines down to 1324), and the tree
   was made clippy-clean.
 

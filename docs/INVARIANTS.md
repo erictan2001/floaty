@@ -23,7 +23,7 @@ Every section below documents an invariant where past changes entered a fix-then
 
 **Forbidden Moves:**
 
-- Never pass bare `HWND_BOTTOM` in `WM_WINDOWPOSCHANGING` or `lower_to_bottom` when a desktop host exists; always anchor immediately above `get_desktop_host_hwnd()` skipping `self`, owned windows (e.g. `Default IME`, `MSCTFIME UI`), `host`-owned windows, and peer bottom overlays.
+- Never pass bare `HWND_BOTTOM` in `WM_WINDOWPOSCHANGING` or `lower_to_bottom` when a desktop host exists; always anchor immediately above `find_desktop_host_hwnd()` skipping `self`, owned windows (e.g. `Default IME`, `MSCTFIME UI`), `host`-owned windows, and peer bottom overlays.
 - Never apply `DESKTOP_LAYER_REF` / `BOTTOM_OVERLAY_REF` or `GWLP_HWNDPARENT` to ordinary windows (`settings`, etc.).
 - Never add `WS_EX_NOACTIVATE` to `desktop-overlay`: typing in notes and folder rename inputs requires activation.
 - Keep `WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX` stripped on overlays so shell minimize-all skips them.
@@ -48,7 +48,7 @@ Every section below documents an invariant where past changes entered a fix-then
 **Forbidden Moves:**
 
 - Never call Tauri `window.show()` or `window.hide()` directly on desktop-layer windows; use `show_presence_window` / `hide_presence_window`.
-- Keep `SHELL_CLASSES` (`Progman`, `WorkerW`, `Shell_TrayWnd`, Start/Alt-Tab hosts) excluded from fullscreen detection so Show Desktop or taskbar focus never hides overlays.
+- Keep `SHELL_CLASSES` (`Progman`, `WorkerW`, `Shell_TrayWnd`, `Shell_SecondaryTrayWnd`, Start/Alt-Tab hosts) excluded from fullscreen detection so Show Desktop or taskbar focus never hides overlays.
 
 **Required Verification:** `cargo test` (`presence::tests`) + `npm run verify:presence`.
 
@@ -68,7 +68,7 @@ Every section below documents an invariant where past changes entered a fix-then
 
 **Forbidden Moves:**
 
-- Never add another `listen("floaty-settings-changed")` listener outside `src/widgets/lib.ts`.
+- Never add another `listen("floaty-settings-changed")` listener outside `src/widgets/theme.ts` (re-exported through `src/widgets/lib.ts`).
 - Never write UI scaffolding sizes (like open folder panels or modal plugin overlays) into `rec.data` as widget dimensions.
 - Never allow `floaty_save` to create or repoint `path` / `target` / unapproved plugin kinds.
 

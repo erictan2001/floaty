@@ -22,7 +22,7 @@ on your wallpaper. It is **Windows 10 and 11 only**.
 2. Run it. SmartScreen may warn that the app is unsigned: choose _More info_ →
    _Run anyway_.
 3. On first run, pick the folder Floaty should use as your desktop. Your real Desktop
-   is the usual answer; you can change it later in **Settings → Files**.
+   is the usual answer; you can change it later in **Settings → Add**.
 
 ![Floaty on a desktop](screenshots/desktop-screenshot.png)
 
@@ -30,8 +30,8 @@ on your wallpaper. It is **Windows 10 and 11 only**.
 
 **Your folder is the desktop.** Point Floaty at a folder and everything inside it
 becomes a floatie. It watches the folder, so a file you add, rename or delete in
-Explorer shows up, moves or vanishes on the desktop straight away (and **Settings → Files**
-also has a manual **sync now** trigger when needed).
+Explorer shows up, moves or vanishes on the desktop straight away (and **Settings → Add**
+also has a manual **sync** trigger when needed).
 
 **The files are real.** When you drop one floatie onto another they become a folder,
 and the files genuinely move into it on disk. Removing a file floatie sends it to the
@@ -42,11 +42,11 @@ Drag one and it lands where you let go. Drop it squarely on a second icon and th
 arm a merge preview first, the way Android shows the folder you are about to make.
 
 **Widgets live there too.** The same physics, the same settings, one right-click from
-pin-on-top — see [Widgets, plugins and settings](docs/WIDGETS.md).
+pin-on-top — see [Architecture & widgets](docs/ARCHITECTURE.md#built-in-widgets).
 
 **One overlay per screen.** Floaties can live on a second monitor and be dragged
 between monitors mid-drag, each screen rendering at its own scale factor. See
-[How Floaty thinks](docs/CONCEPTS.md).
+[Floaty Architecture](docs/ARCHITECTURE.md).
 
 **A launcher and a log.** `Ctrl+Alt+Space` opens a search palette on the screen your
 pointer is on, and **Settings → Diagnostics** shows the log tail, the monitor
@@ -69,7 +69,7 @@ npm run tauri dev
 ```
 
 The first run asks which folder to use as your desktop — your real Desktop is the
-usual answer, and you can change it later in **Settings → Files**. Everything
+usual answer, and you can change it later in **Settings → Add**. Everything
 Floaty stores lives in `%APPDATA%\com.floaty.app\`; the log is
 `%APPDATA%\com.floaty.app\floaty.log`, and it rotates rather than being wiped.
 
@@ -83,16 +83,16 @@ framework: each widget builds its own DOM and throws the tree away when it
 re-renders. Everything on screen is one full-screen transparent overlay window per
 monitor, so the GPU cost tracks the overlay, not the number of widgets.
 
-| I want to...                              | Read                                             |
-| ----------------------------------------- | ------------------------------------------------ |
-| understand why it behaves the way it does | [How Floaty thinks](docs/CONCEPTS.md)            |
-| use or write a widget                     | [Widgets, plugins and settings](docs/WIDGETS.md) |
-| build it, run it, check it                | [Working on Floaty](docs/DEVELOPING.md)          |
-| write a plugin                            | [docs/PLUGINS.md](docs/PLUGINS.md)               |
-| contribute to Floaty                      | [Contributing Guidelines](CONTRIBUTING.md)       |
-| report a security vulnerability           | [Security Policy](SECURITY.md)                   |
-| see what changed in each release          | [Changelog](CHANGELOG.md)                        |
-| publish a version                         | [Shipping a release](docs/RELEASING.md)          |
+| I want to...                             | Read                                        |
+| ---------------------------------------- | ------------------------------------------- |
+| understand architecture, widgets & files | [Floaty Architecture](docs/ARCHITECTURE.md) |
+| check Win32, store & security invariants | [System Invariants](docs/INVARIANTS.md)     |
+| build it, run it, check it               | [Working on Floaty](docs/DEVELOPING.md)     |
+| write or install a plugin                | [Plugins](docs/PLUGINS.md)                  |
+| contribute to Floaty                     | [Contributing Guidelines](CONTRIBUTING.md)  |
+| report a security vulnerability          | [Security Policy](SECURITY.md)              |
+| see what changed in each release         | [Changelog](CHANGELOG.md)                   |
+| publish a version                        | [Shipping a release](docs/RELEASING.md)     |
 
 ![The General settings pane](screenshots/settings-general.png)
 
@@ -102,7 +102,7 @@ Floaty is Windows-only and built with heavy AI assistance; both are stated plain
 [Working on Floaty](docs/DEVELOPING.md#built-with-ai), along with the list of things
 it does not do yet.
 
-Floaty makes two kinds of outside request: the update check, which runs when you press its button, and the addresses a plugin declares and you approve. There is no telemetry. [The details are in CONCEPTS](docs/CONCEPTS.md#outside-requests).
+Floaty makes outside requests only for the update check (when you press its button) and for the HTTPS `sources` a plugin declares and you approve (plus loopback-only `localServices` under Plugin API 5). There is no telemetry. [The details are in Architecture](docs/ARCHITECTURE.md#outside-requests).
 
 ## License
 

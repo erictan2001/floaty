@@ -15,5 +15,6 @@ Redistribution or modification of these files must comply with Live2D Inc.'s lic
 
 - `pixi.js` and `@pixi/unsafe-eval` (`^6.5.10`) — MIT License
 - `pixi-live2d-display` (`^0.4.0`) — MIT License
-- Tauri (`tauri`, `tauri-plugin-*`, `@tauri-apps/*`) — Apache-2.0 / MIT
-- Windows for Rust (`windows`, `windows-sys`) — MIT / Apache-2.0
+- Tauri (`tauri`, `tauri-build`, `tauri-plugin-*`, `@tauri-apps/*`) — Apache-2.0 / MIT
+- Windows for Rust (`windows`, `windows-core`) — MIT / Apache-2.0
+- `serde`, `serde_json`, `tokio`, `reqwest`, `rustls`, `sha2`, `zip`, `png` — MIT / Apache-2.0 (see `src-tauri/Cargo.lock` for exact versions and transitive licenses)

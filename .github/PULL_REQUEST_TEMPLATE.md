@@ -12,10 +12,11 @@
 
 ## Quality Checklist
 
-- [ ] `npm test` passes (Vitest unit tests)
-- [ ] `cargo test --manifest-path src-tauri/Cargo.toml` passes (backend tests)
-- [ ] `cargo fmt --manifest-path src-tauri/Cargo.toml --check` passes
-- [ ] `npm run check:plugins` and `npx tsc --noEmit` pass
+- [ ] Change is scoped to one concern/subsystem (no unrelated sweep edits)
+- [ ] Added or updated a regression test (`cargo test`, Vitest / `happy-dom`, or `verify/` probe)
+- [ ] `npm run lint` passes (`format:check`, `check:plugins`, `check:version`, `check:contracts`, `tsc --noEmit`)
+- [ ] `npm run check:examples` and `npm test` pass
 - [ ] `npm run build` succeeds cleanly
+- [ ] `cargo fmt --manifest-path src-tauri/Cargo.toml --check`, `cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings`, and `cargo test --manifest-path src-tauri/Cargo.toml` pass
 - [ ] Does not perform destructive operations on real desktop files without user confirmation
-- [ ] Updated documentation or changelog if applicable
+- [ ] Updated canonical owner doc or `CHANGELOG.md` if applicable (without duplicating tables/counts)

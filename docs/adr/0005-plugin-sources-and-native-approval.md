@@ -32,3 +32,12 @@ Plugin API version 3 carries `sources` and the `api.settings()` change from 0.2.
   lists them.
 - The request-path check (F0: whether WebRTC, DNS prefetch or preconnect can reach the network from
   a WebView2 page) has not been run. Shipping waits for it.
+
+## Later updates
+
+- In `0.3.3`, the three remaining page-trust gaps listed above were closed: `floaty_set_settings`
+  and `floaty_root_guard` accept only the stored root or a dialog-picked path (`floaty_pick_root` /
+  `floaty_pick_live2d_root`), and clipboard paste (`clipboard_paste_at`) is internal to the Rust
+  global hotkey.
+- Plugin API version 5 subsequently added loopback-only `localServices` (`127.0.0.1`, ports
+  `1024–65535`), disclosed in the same native approval dialog and proxied in Rust (`plugin_local.rs`).

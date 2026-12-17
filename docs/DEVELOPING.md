@@ -7,7 +7,7 @@ goes anywhere.
 
 - Windows 10 or 11 (Win32 shell, Recycle Bin and WASAPI loopback are used
   directly). Windows 10 needs the WebView2 runtime; Windows 11 ships it.
-- Rust (stable) and Node 18+ for building from source.
+- Rust (stable) and Node 21+ (CI uses Node 22; verification probes rely on Node's global `WebSocket`).
 
 ## Building
 
@@ -39,14 +39,17 @@ Two things worth knowing before they cost you an afternoon:
 ## Checks
 
 ```powershell
-npm run lint               # format check + plugin check + tsc --noEmit
+npm run lint               # format + plugin + version + cross-boundary contracts + tsc
+npm run check:contracts    # IPC args, capability coverage, probe checks, invariants, doc links
+npm run check:examples     # verify example plugins import cleanly
 npm run format:write       # auto-format with Prettier
-npm test                   # vitest: pure frontend widget logic
-cargo test                 # 128 backend tests, run from src-tauri
+npm test                   # vitest: pure logic + happy-dom widget lifecycle tests
+cargo test                 # Rust backend unit & integration tests, run from src-tauri
 cargo fmt --check          # rustfmt formatting check (in src-tauri)
-cargo clippy -- -D warnings # Clippy linter checks (in src-tauri)
+cargo clippy --all-targets -- -D warnings # Clippy linter checks (in src-tauri)
 npm run verify:panes       # render every settings pane headlessly (needs npm run dev)
-npm run verify:app         # check the running app over its debug port
+npm run verify:palette     # keyboard-drive the launcher palette (needs npm run dev)
+npm run verify:show-desktop # isolated Win32 Z-order & Show Desktop probe
 ```
 
 `verify/` holds the probes for the two halves `cargo test` cannot reach: the pages,
@@ -74,77 +77,55 @@ locks the executable the test link step needs.)
 Two tiers.
 
 **Pull requests** (`.github/workflows/ci.yml`) run the fast gates: `format:check`,
-`check:plugins`, `tsc --noEmit`, `npm test`, `npm run build`, `cargo fmt --check`,
-`cargo clippy -- -D warnings`, `cargo test --lib`, and the two page probes that need
-nothing but a dev server — `verify:panes` and `verify:palette`. `verify:app` is
-deliberately absent: it talks to a _running_ floaty over its debug port, and a
-pull-request runner has no desktop to put one on.
+`check:plugins`, `check:examples`, `check:version`, `check:contracts`, `tsc --noEmit`,
+`npm test`, `npm run build`, `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
+`cargo test --lib`, and the two page probes that need nothing but a dev server —
+`verify:panes` and `verify:palette`. `verify:app` is deliberately absent: it talks to
+a _running_ floaty over its debug port, and a pull-request runner has no desktop to
+put one on.
 
-**Nightly** (`.github/workflows/nightly.yml`) is the slow half: the whole `cargo test`
-suite rather than `--lib` alone, the six probes that drive the _running_ app —
-`verify:app`, `verify:drag`, `verify:presence`, `verify:redo`, `verify:stranded` and
-`verify:panel-drag` — and a real NSIS installer build, which is measured and thrown away.
-A hosted runner has no desktop to put the app on, so those six report that they could not
-run and are recorded as skipped rather than counted as green; dispatch the workflow with
-`start_app: true` from a runner that has a desktop to run them for real. The two page
-probes are not repeated here — they already run on every pull request.
+**Nightly** (`.github/workflows/nightly.yml`, job `nightly-checks` + `installer`) is
+the slow half: the whole `cargo test` suite rather than `--lib` alone, all three
+headless page probes (`verify:panes`, `verify:palette`, `verify:trail-page`), the
+isolated fixture probes (`verify:show-desktop`, `verify:redo`, `verify:drag`,
+`verify:presence`), the attach-mode probes (`verify:app`, `verify:arrangement`,
+`verify:image-thumbnail`, `verify:stranded`, `verify:panel-drag`), and a real NSIS
+installer build verified with `scripts/verify-updater-feed.mjs` and then discarded.
+A hosted runner has no desktop to put the app on, so probes that need a live desktop
+exit 2 and are recorded as skipped rather than counted as green; dispatch the workflow
+with `start_app: true` from a runner that has a desktop to run them for real.
 
 ![The Diagnostics pane: the desktop's state now, with monitors, windows, disk and the log folded below](../screenshots/diagnostics-pane.png)
 
 ## Project layout
 
-```text
-index.html / settings.html   widget host page / settings UI
-src/
-  bootstrap.ts   error forwarding + hash router (#/overlay, #/note/:id, …)
-  main.ts        mounts the routed plugin, heartbeat for ordinary pages
-  overlay.ts     the desktop and top overlays: slot layout, mounting, hit rects
-  style.css      all widget and settings styling (one --panel-* theme recipe)
-  settings.ts    settings shell: rail, panes, save plumbing
-  settings/
-    api.ts       safe invoke + error banner
-    dom.ts       group / row / card builders shared by every pane
-    params.ts    the setting table: key, label, range, unit
-    pane.ts      Pane interface
-    store.ts     settings cache, debounced saves, widget list reload
-    panes/       general, desktop, add (apps + files), motion, plugins, diagnostics
-  widgets/
-    plugin.ts        frontend plugin registry + FloatyPlugin interface
-    pluginManifest.ts reads the backend manifest
-    lib.ts           store access, settings fan-out, drag, animation, sizing
-    physics.ts       stepBody / supportGone: one integrator for every faller
-    appicon.ts       app + file launchers (one implementation, two kinds)
-    folder.ts        group folders, grid, drag in/out
-    note.ts clock.ts live2d.ts live2dPlugin.ts live2dBounds.ts
-    sysmon.ts visualizer.ts
-src-tauri/src/
-  lib.rs        store, overlays and windows, watcher wiring, tray, apps, icons
-  plugins.rs    backend plugin registry, manifests, sizing, installed plugins
-  plugin_install.rs  install, inspect and remove a plugin archive or folder
-  palette.rs    the launcher: its window, its hotkey, and how a query is ranked
-  screens.rs    the monitors in both spaces (physical and logical) and the mapping
-  diagnostics.rs the log (rotation, tail, sizes) and the report the pane renders
-  settings_store.rs the settings type, its file, and the one writer
-  desktop_actions.rs drops, clipboard, the cut list and the global shortcuts
-  presence_rules.rs fullscreen and idle presence
-  updates.rs    the manual update check and install
-  arrangement.rs a display change: fit now, rearrange once the shape settles
-  drag_commands.rs where a dragged floatie is, and who owns the gesture
-  icons.rs      stored icons: files named by content, and the urls that point at them
-  undo.rs       what the last few changes were, so one press can put them back — and
-                what they left behind, so the next press can replay them
-  fs_watch.rs   the root-folder watcher
-  audio.rs      WASAPI loopback capture for the visualizer
-  sysmon.rs     CPU / GPU / RAM sampling
-  shell_ops.rs  shell-level file operations (shortcuts, icons, recycle)
-  main.rs       entry point
-docs/PLUGINS.md                 plugin authoring reference
-examples/plugins/               worked example plugins, and their README
-scripts/check-plugins.mjs       backend/frontend plugin id agreement
-scripts/set-version.mjs         write the version into every file that carries one
-verify/                        headless probes: the settings panes, the running app
-.github/workflows/release.yml   tagged build → checked release + signed updater feed
-```
+Top-level directories only (avoid hand-listing individual files that drift over time):
+
+| Path                      | Owns                                                                                                     |
+| ------------------------- | -------------------------------------------------------------------------------------------------------- |
+| `src/`                    | plain-DOM TypeScript frontend (`overlay.ts`, `palette.ts`, `settings/`, `widgets/`, `styles/`)           |
+| `src-tauri/src/`          | Rust backend (Win32 pinning, store, watcher, plugins, scenes, focus, audio, sysmon)                      |
+| `src-tauri/capabilities/` | per-window Tauri capability manifests                                                                    |
+| `scripts/`                | build/CI guards (`check-plugins`, `check-contracts`, `check-examples`, `check-version`, release helpers) |
+| `verify/`                 | headless CDP page probes and isolated `Fixture` live-desktop probes                                      |
+| `examples/plugins/`       | worked third-party example plugins (`countdown`, `trail`, `zen`)                                         |
+| `docs/`                   | the 5 living technical docs below + immutable historical ADRs in `docs/adr/`                             |
+
+## Documentation ownership
+
+Each cross-cutting fact has **one canonical owner** — update it there and link to it from
+other docs rather than duplicating tables or counts (`docs/adr/` files are immutable
+point-in-time records):
+
+| Fact                                                     | Canonical owner                                                                |
+| -------------------------------------------------------- | ------------------------------------------------------------------------------ |
+| Architecture, vocabulary, widgets, Settings & data files | [docs/ARCHITECTURE.md](ARCHITECTURE.md)                                        |
+| Subsystem invariants & regression rules                  | [docs/INVARIANTS.md](INVARIANTS.md)                                            |
+| Threat model, capabilities & plugin trust grants         | [SECURITY.md](../SECURITY.md)                                                  |
+| Plugin manifest & API v1–v5 reference                    | [docs/PLUGINS.md](PLUGINS.md)                                                  |
+| Build, checks, layout & CI tiers                         | [docs/DEVELOPING.md](DEVELOPING.md)                                            |
+| Verification probes & fixture runtime                    | [verify/README.md](../verify/README.md)                                        |
+| Versioning policy & releasing                            | [ADR 0003](adr/0003-two-version-numbers.md), [docs/RELEASING.md](RELEASING.md) |
 
 ## Notes for anyone working on it
 
@@ -160,9 +141,6 @@ verify/                        headless probes: the settings panes, the running 
   which swallowed click and double-click sequences and raced the motion loops.
 - Window create and close run off the command thread — blocking on main-thread
   dispatch froze the settings UI.
-- `cargo check` reports two unused constants, `RDW_ERASE` and `RDW_UPDATENOW`:
-  they are the unhired half of the `RedrawWindow` flag set declared next to the
-  two that the repaint helper uses. The warning is expected.
 
 ## Known limits
 

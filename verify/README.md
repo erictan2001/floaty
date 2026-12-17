@@ -21,7 +21,10 @@ testing.
 | `npm run verify:arrangement`     | sends the display-change message Windows sends, to every window, and reads the log back: the windows and pages must refit at once, and the _desktop_ must not be rearranged for the reported shape until that shape has stopped changing                                                                                                                                  | the running app                 |
 | `npm run verify:image-thumbnail` | adds four generated images as real floaties through the same path a dropped photo takes, then reads back the icon each record holds: its own picture at its own proportions within 256px, distinct bytes per file — and deletes the records on the way out                                                                                                                | the running app                 |
 | `npm run verify:palette`         | renders the launcher palette with its search stubbed, types into it, and asserts the keys do what they say                                                                                                                                                                                                                                                                | `npm run dev`                   |
-| `npm run verify:drag`            | drags a real floatie from one screen to the other with real input events, then checks it arrived, landed where the pointer held it, is drawn by exactly one window, and that no file was merged on the way                                                                                                                                                                | see below, two screens          |
+| `npm run verify:drag`            | drags a real floatie from one screen to the other with real input events, then checks it arrived, landed where the pointer held it, is drawn by exactly one window, and that no file was merged on the way                                                                                                                                                                | isolated fixture, two screens   |
+| `npm run verify:presence`        | opens real DPI-aware fullscreen windows on one screen at a time and across all screens to verify per-screen hiding, quiet state, and audio capture pause/resume                                                                                                                                                                                                           | isolated fixture, two screens   |
+| `npm run verify:redo`            | writes two throwaway files in an isolated fixture, merges them into a folder, undoes, redoes, and verifies disk and store parity                                                                                                                                                                                                                                          | nothing; starts its own fixture |
+| `npm run verify:stranded`        | moves a panel floatie off-screen and verifies `floaty_rehome_floaties` brings it back onto a visible monitor                                                                                                                                                                                                                                                              | the running app                 |
 | `npm run verify:panel-drag`      | drags a panel floatie (`sysmon`, `clock`, `note` or `visualizer`) with real pointer input and verifies its record moves and lands cleanly                                                                                                                                                                                                                                 | the running app                 |
 | `npm run verify:show-desktop`    | opens an isolated fixture desktop with an external app window, clicks a real folder widget open, and verifies across `ToggleDesktop`, `MinimizeAll`, and `Win+D` that `desktop-overlay` stays strictly above `Progman` (and strictly below normal apps), clickable (`WindowFromPoint` hits Floaty), and never spawns duplicate `widget-note-*` windows                    | nothing; starts its own fixture |
 | `npm run verify:trail-page`      | loads the real trail module into the real overlay with the IPC stubbed, then opens the save page and the drawing surface, escapes each, and checks the panel came back to its own size and place — and that no save along the way recorded the screen's size as the panel's                                                                                               | nothing; it starts its own vite |
@@ -191,16 +194,14 @@ Two things that come with a world of your own:
   findable) and closes the sockets — an open WebSocket keeps node's event loop alive, which
   looks exactly like a hung probe.
 
-Not every probe can have a world of its own, and the ones that cannot are worth naming. A
-fixture store starts empty — a file tile, a folder tile, nothing else — so a probe whose
-first act is "find the sysmon panel" finds nothing to look at, and a probe that verifies
-_the gap between two screens_ cannot invent the screens. `drag`, `panel-drag` and `stranded`
-still need the machine's own monitors for that reason, and they are also the three that move
-things a person owns. `image-thumbnail` is the fourth that touches the real desktop — it adds
-only floaties it generated itself, and deletes each record on the way out — but it needs no
-second screen for that. The split is deliberate: a fixture is the default, and the real desktop
-is for what a directory cannot fake — two screens at different scales, a foreground fullscreen
-window, the desktop window itself, the Recycle Bin, a global hotkey another app may hold.
+Not every probe can have a world of its own, and the ones that cannot are worth naming.
+`drag`, `presence`, `redo` and `show-desktop` all launch their own isolated `Fixture`
+(with `drag` and `presence` still needing two real monitors). `panel-drag` and `stranded`
+attach to a running desktop with an existing panel floatie, and `image-thumbnail` attaches
+to a running app and adds/deletes its own generated PNGs. The split is deliberate: a fixture
+is the default, and the real desktop is for what a directory cannot fake — two screens at
+different scales, a foreground fullscreen window, the desktop window itself, the Recycle Bin,
+or a global hotkey another app may hold.
 
 ## Writing a new probe
 
@@ -250,6 +251,6 @@ halves matter — `live` is whether Windows accepted the registration (another a
 already own the key), `visible` is whether the window actually came up.
 
 Page probes are not a substitute for the backend tests (`cargo test`, from
-`src-tauri`) or for the pure-math drivers (`scripts/physsim.js` for the physics,
-`scripts/l2dcheck.js` for the live2d boundary maths — both documented in the
-`floaty-widget-plugin` skill).
+`src-tauri`) or for the pure-math Vitest suites (`npm test`, including
+`src/widgets/physics.test.ts`, `src/widgets/live2dBounds.test.ts`,
+`src/widgets/placement.test.ts`, and `src/widgets/lib.test.ts`).

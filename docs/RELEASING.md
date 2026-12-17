@@ -85,14 +85,18 @@ check, different reader: [Releasing an update](#releasing-an-update).
 A tag is the release. Write the version down once, tag it, push:
 
 ```powershell
-node scripts/set-version.mjs 0.2.0   # tauri.conf.json, Cargo.toml, package.json
-git commit -am "release 0.2.0"
-git tag v0.2.0
+node scripts/set-version.mjs 0.4.0   # package.json, package-lock.json, tauri.conf.json, Cargo.toml, Cargo.lock
+git commit -am "chore(release): 0.4.0"
+git tag v0.4.0
 git push origin main --tags
 ```
 
-Those three files are the only ones that carry a version, and the bump lands at tag
-time, so `main` carries the version being worked on and never claims one older than the newest tag ([ADR 0003](adr/0003-two-version-numbers.md)).
+Those five files are the only ones that carry a version, and the release workflow also
+writes the tag version into its checkout before building and runs `sync-main-version`
+after a stable release publishes, so `main` always states the last released version and
+never claims one older than the newest stable tag ([ADR 0003](adr/0003-two-version-numbers.md)).
+Tags containing `-` (e.g. `v0.4.0-rc.1`) publish as GitHub prereleases and skip
+`sync-main-version`.
 
 `.github/workflows/release.yml` then checks the tree (`check-plugins`, `tsc`, and
 `cargo test` — a tag whose tests fail gets no release), builds the bundles for **both
@@ -217,12 +221,11 @@ The eighth runs before anything is uploaded: the installers that were just built
 not empty, are the file types they claim to be (MZ for an `.exe`), and each has a `.sig`
 that verifies over its file.
 
-Locally, `npm run verify:updater` is the entry point to the same guard — it runs the
-`--artifacts` mode, so it wants the tag and the files:
+Locally, `npm run verify:updater` invokes `scripts/verify-updater-feed.mjs` directly — pass
+`--tag` and `--artifacts` (or `--repo`) to choose which half of the checks to run:
 
 ```powershell
-$env:TAG = "v0.2.0"
-npm run verify:updater -- "src-tauri/target/release/bundle/nsis/Floaty_0.2.0_x64-setup.exe,src-tauri/target/release/bundle/nsis/Floaty_0.2.0_x64-setup.exe.sig"
+npm run verify:updater -- --tag v0.3.3 --artifacts "src-tauri/target/release/bundle/nsis/Floaty_0.3.3_x64-setup.exe,src-tauri/target/release/bundle/nsis/Floaty_0.3.3_x64-setup.exe.sig"
 ```
 
 It reads the config, checks the endpoint and the public key, then each artifact and its

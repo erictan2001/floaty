@@ -1,7 +1,7 @@
 # Plugins
 
 A plugin is a widget kind: a launcher, a note, a clock, a live companion, or
-whatever you write. Floaty ships nine of them, and it loads more from a folder on
+whatever you write. Floaty ships eight of them, and it loads more from a folder on
 disk — so you can install one somebody else wrote, or ship your own, without
 touching floaty's source.
 
@@ -28,7 +28,7 @@ a special case.
 
 **From a `.zip`** — the usual way to receive one:
 
-1. Settings → **Plugins** → **install from .zip…** and pick the archive.
+1. Settings → **Plugins** → **install .zip…** and pick the archive.
 2. Floaty unpacks it into a scratch folder, checks that it _is_ a plugin (one
    `plugin.json`, a valid id that does not clash with a built-in, an entry file
    inside the folder), and only then moves it into
@@ -65,7 +65,7 @@ how many floaties that is before you answer.
    `%APPDATA%\com.floaty.app\plugins`.
 2. Put the plugin's folder there, so you have
    `…\plugins\countdown\plugin.json` and `…\plugins\countdown\index.js`.
-3. Press **rescan plugins**.
+3. Press **rescan**.
 
 A folder floaty cannot use is named in settings under the buttons, with the
 reason — a broken plugin never takes the desktop down with it. The plugins folder
@@ -152,7 +152,11 @@ export default {
     const rec = await api.record.load(id);
     const box = document.createElement("div");
     box.textContent = `hello from ${id}`;
-    box.style.cssText = "width:100%;height:100%;display:grid;place-items:center;color:#fff";
+    box.style.width = "100%";
+    box.style.height = "100%";
+    box.style.display = "grid";
+    box.style.placeItems = "center";
+    box.style.color = "#fff";
     root.append(box);
 
     api.enableDrag(box, rec); // drag the widget by `box`, position saved
@@ -200,23 +204,23 @@ time.
 Everything a plugin needs from floaty. Use this instead of importing floaty's
 own modules: this surface stays stable, floaty's internals do not.
 
-| Member                                | What it does                                                                                                                                                                                                                                                                                                             |
-| ------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `api.invoke(cmd, args)`               | Call any backend command, e.g. `floaty_list`, `floaty_save`, `floaty_scan_apps`. `floaty_refresh` takes `{ ids }` and remounts those widgets: the way to make floaties you moved or changed from your own widget notice their new records.                                                                               |
-| `api.log(msg)`                        | Append to `%APPDATA%\com.floaty.app\floaty.log`. The only way to see inside the overlay — use it while developing.                                                                                                                                                                                                       |
-| `api.record.load(id)`                 | The widget's record: `id`, `kind`, `x`, `y`, `data`.                                                                                                                                                                                                                                                                     |
-| `api.record.save(rec)`                | Persist it. `data` is yours.                                                                                                                                                                                                                                                                                             |
-| `api.enableDrag(el, rec, opts?)`      | Make `el` drag the widget around (whole surface, or a title bar) **and keep the position saved**. A press only becomes a drag after ~4px of travel, so clicks still reach your own handlers, and buttons/inputs/the resize grip keep working.                                                                            |
-| `api.setPos(id, x, y, {transient})`   | Move the widget (keeps the desktop's hit rects in step). The widget's own position is written to its record, so a later `record.save` is not needed to make it stick; another floatie's id is the low-level move instead, and that one _does_ need the save. `transient: true` says the move is scaffolding — see below. |
-| `api.setSize(id, w, h, {transient})`  | Resize the widget's slot. The widget's own size is written to its record; another floatie's is the low-level resize. `transient: true` for a stretch to catch the mouse — see below.                                                                                                                                     |
-| `api.addPinMenu(wrap, getRec, opts?)` | The standard right-click menu for this widget. `opts.rows(api)` adds the plugin's own rows above the standard ones — `row`, `run`, `divider`, `note`, `close`, and `swap` to draw a list in place of the commands (how the live2d model picker works).                                                                   |
-| `api.addResizeHandle(wrap, rec)`      | Bottom-right grip that resizes and saves the record. Its floor is the manifest's `minSize` (or the built-in kind's limit); nothing to pass.                                                                                                                                                                              |
-| `api.removeSelf(rec)`                 | Remove the widget, asking first when the user enabled confirmation.                                                                                                                                                                                                                                                      |
-| `api.settings()`                      | Current global settings (`gravity`, `bounce`, …).                                                                                                                                                                                                                                                                        |
-| `api.onSettings(cb)`                  | Run `cb` on every settings change, and once when the settings are first loaded. This is how a widget follows a setting — see [the note above](#indexjs).                                                                                                                                                                 |
-| `api.watchSettings()`                 | Make sure the settings have been loaded once. `settings()` reads whatever is cached, and this reports nothing back to you.                                                                                                                                                                                               |
-| `api.displayName(name)`               | The desktop's caption rule: `Arc.lnk` → `Arc`, while a file keeps its extension. Use it for any label that names a file.                                                                                                                                                                                                 |
-| `api.monitorArea()`                   | The desktop area the widget may use: `{ x, y, w, h }`. Every screen, not just the primary — one overlay covers the whole arrangement, so a widget can sit or be dragged on any monitor.                                                                                                                                  |
+| Member                                | What it does                                                                                                                                                                                                                                                                                                                                     |
+| ------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `api.invoke(cmd, args)`               | Call an allowlisted backend command (`ALLOWED_PLUGIN_COMMANDS` in `src/widgets/plugin.ts`: record/list/refresh, settings read, monitor/screen queries, hit rects, log, and heartbeat). `floaty_refresh` takes `{ ids }` and remounts those widgets: the way to make floaties you moved or changed from your own widget notice their new records. |
+| `api.log(msg)`                        | Append to `%APPDATA%\com.floaty.app\floaty.log`. The only way to see inside the overlay — use it while developing.                                                                                                                                                                                                                               |
+| `api.record.load(id)`                 | The widget's record: `id`, `kind`, `x`, `y`, `data`.                                                                                                                                                                                                                                                                                             |
+| `api.record.save(rec)`                | Persist it. `data` is yours.                                                                                                                                                                                                                                                                                                                     |
+| `api.enableDrag(el, rec, opts?)`      | Make `el` drag the widget around (whole surface, or a title bar) **and keep the position saved**. A press only becomes a drag after ~4px of travel, so clicks still reach your own handlers, and buttons/inputs/the resize grip keep working.                                                                                                    |
+| `api.setPos(id, x, y, {transient})`   | Move the widget (keeps the desktop's hit rects in step). The widget's own position is written to its record, so a later `record.save` is not needed to make it stick; another floatie's id is the low-level move instead, and that one _does_ need the save. `transient: true` says the move is scaffolding — see below.                         |
+| `api.setSize(id, w, h, {transient})`  | Resize the widget's slot. The widget's own size is written to its record; another floatie's is the low-level resize. `transient: true` for a stretch to catch the mouse — see below.                                                                                                                                                             |
+| `api.addPinMenu(wrap, getRec, opts?)` | The standard right-click menu for this widget. `opts.rows(api)` adds the plugin's own rows above the standard ones — `row`, `run`, `divider`, `note`, `close`, and `swap` to draw a list in place of the commands (how the live2d model picker works).                                                                                           |
+| `api.addResizeHandle(wrap, rec)`      | Bottom-right grip that resizes and saves the record. Its floor is the manifest's `minSize` (or the built-in kind's limit); nothing to pass.                                                                                                                                                                                                      |
+| `api.removeSelf(rec)`                 | Remove the widget, asking first when the user enabled confirmation.                                                                                                                                                                                                                                                                              |
+| `api.settings()`                      | Current global settings (`gravity`, `bounce`, …).                                                                                                                                                                                                                                                                                                |
+| `api.onSettings(cb)`                  | Run `cb` on every settings change, and once when the settings are first loaded. This is how a widget follows a setting — see [the note above](#indexjs).                                                                                                                                                                                         |
+| `api.watchSettings()`                 | Make sure the settings have been loaded once. `settings()` reads whatever is cached, and this reports nothing back to you.                                                                                                                                                                                                                       |
+| `api.displayName(name)`               | The desktop's caption rule: `Arc.lnk` → `Arc`, while a file keeps its extension. Use it for any label that names a file.                                                                                                                                                                                                                         |
+| `api.monitorArea()`                   | The desktop area the widget may use: `{ x, y, w, h }`. Every screen, not just the primary — one overlay covers the whole arrangement, so a widget can sit or be dragged on any monitor.                                                                                                                                                          |
 
 #### `apiVersion` 2
 
@@ -230,7 +234,7 @@ it simply does not see these.
 | `api.every(id, ms, fn)`    | Run `fn` every `ms`. The timer belongs to the widget: floaty clears it when the widget is removed or remounted.                    |
 | `api.after(id, ms, fn)`    | The same, once, `ms` from now.                                                                                                     |
 | `api.on(id, event, fn)`    | Follow one of floaty's own events (below). Returns a function that stops listening. Cleaned up with the widget.                    |
-| `api.apiVersion`           | `2` on this build.                                                                                                                 |
+| `api.apiVersion`           | `5` on this build (or the manifest's declared `apiVersion`, 1–5).                                                                  |
 
 `id` is the widget record id you were mounted with — the same one
 `api.record.load` takes. Every timer and listener is keyed by it.
@@ -374,7 +378,7 @@ of the plugin contract).
 - `api.log("…")` → `%APPDATA%\com.floaty.app\floaty.log`.
 - A plugin that fails to import is logged (`[plugin] <id> failed to load: …`) and
   skipped; a `mount()` that throws is logged too (`[overlay] mount <id> failed: …`).
-- Edit the files, press **rescan plugins**, and both windows reload — no restart.
+- Edit the files, press **rescan**, and both windows reload — no restart.
   A `plugin.json` you broke is reported by name in settings.
 - A settings edit logs what each window received and what each widget did with it
   (`[motion] desktop-overlay settings: ratio=0 …`, `[motion] app-17 -> static …`),

@@ -17,7 +17,7 @@ This project adheres to the Contributor Covenant Code of Conduct. By participati
 ### Prerequisites
 
 - **Operating System:** Windows 10 or 11 (Win32 APIs, WebView2, and WASAPI loopback are required).
-- **Node.js:** Node 20 or higher.
+- **Node.js:** Node 21 or higher (CI uses Node 22; verification probes use Node's global `WebSocket`).
 - **Rust:** Stable toolchain (`rustup default stable`).
 - **C++ Build Tools:** Visual Studio C++ Build Tools (for MSVC targets).
 
@@ -64,7 +64,7 @@ cargo test --manifest-path src-tauri/Cargo.toml
 
 # 5. Check Rust formatting and linter
 cargo fmt --manifest-path src-tauri/Cargo.toml --check
-cargo clippy --manifest-path src-tauri/Cargo.toml -- -D warnings
+cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
 ```
 
 For testing settings panes headlessly:
@@ -79,18 +79,10 @@ See [verify/README.md](verify/README.md) for details on the headless Chrome DevT
 
 ## Which checks need a desktop
 
-- **Every PR** (`.github/workflows/ci.yml`, hosted runner, no desktop): the format,
-  plugin-id and `tsc --noEmit` steps (the parts of `npm run lint`), `npm test`,
-  `npm run build`, `cargo fmt --check`, `cargo clippy -- -D warnings`, `cargo test --lib`,
-  `npm run verify:panes` and `npm run verify:palette`.
-- **Nightly only** (`.github/workflows/nightly.yml`): the full `cargo test` (not just
-  `--lib`), `npm run verify:trail-page`, and the probes that drive the running app,
-  including `verify:app` and `verify:drag`. On a hosted runner those report "could not
-  run" and are recorded as skipped, not green.
-- **Needs a live desktop** with the app running and its debug port open on 9222
-  (`WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=9222 npm run tauri dev`):
-  `npm run verify:app`, and every other probe that attaches to the running app. `verify:drag`
-  also needs two screens. See [verify/README.md](verify/README.md#checking-the-running-app).
+See [docs/DEVELOPING.md#continuous-integration](docs/DEVELOPING.md#continuous-integration)
+for the PR and nightly CI gates, and [verify/README.md](verify/README.md) for the full
+probe table (which probes run headlessly, which launch an isolated `Fixture`, and which
+attach to a running app on port 9222).
 
 ---
 
@@ -101,11 +93,13 @@ See [verify/README.md](verify/README.md) for details on the headless Chrome DevT
 - **Never manipulate real user files during unit tests or probes.** Use isolated test fixtures (e.g. `tempfile::TempDir` in Rust, or `Fixture` in `verify/runtime.mjs`).
 - Never perform silent or destructive operations on disk outside the configured `files_root`.
 
-### 2. Architecture & Modules
+### 2. Architecture, Scope & Single-Owner Docs
 
+- Keep PRs scoped to one concern or subsystem, with a regression test (Rust `cargo test`, Vitest/`happy-dom`, or a `verify/` probe) in the same PR.
 - The Rust backend owns disk operations, Windows shell integration, monitor coordinate mappings, and persistent records.
 - The TypeScript frontend owns widget DOM rendering, animations, and hit-testing rectangles.
-- Consult [docs/CONCEPTS.md](docs/CONCEPTS.md) and [docs/DEVELOPING.md](docs/DEVELOPING.md) to understand core invariants.
+- Consult [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/INVARIANTS.md](docs/INVARIANTS.md), and [docs/DEVELOPING.md](docs/DEVELOPING.md) before modifying invariant-bearing subsystems.
+- Update cross-cutting docs only in their canonical owner ([docs/DEVELOPING.md#documentation-ownership](docs/DEVELOPING.md#documentation-ownership)) and link to them rather than duplicating tables or test counts.
 - If proposing architectural changes, check existing ADRs in [docs/adr/](docs/adr/).
 
 ### 3. Commit Conventions
@@ -130,5 +124,3 @@ We follow Conventional Commits format:
 3. Ensure all tests and format checks pass.
 4. Push to your fork and submit a Pull Request against the `main` branch.
 5. Provide a clear description of the problem solved, testing methodology, and any UX changes.
-
-Maintainers: see [docs/BRANCH-PROTECTION.md](docs/BRANCH-PROTECTION.md) for how `main` is protected.
