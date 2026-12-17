@@ -63,6 +63,7 @@ export function action(
   opts: { cls?: string; busyLabel?: string } = {},
 ): HTMLButtonElement {
   const button = el("button", opts.cls ?? "pill", label);
+  button.type = "button";
   button.addEventListener("click", () => {
     if (button.disabled) return;
     button.disabled = true;

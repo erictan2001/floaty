@@ -224,11 +224,13 @@ interface PluginUninstallReport {
  * what lands cannot disagree. It installs only on a yes there.
  */
 async function installFromArchive(): Promise<void> {
-  const { open } = await import("@tauri-apps/plugin-dialog");
-  const picked = await open({
-    multiple: false,
-    title: "a plugin archive",
-    filters: [{ name: "plugin archive", extensions: ["zip"] }],
+  const picked = await safe("pick plugin archive", async () => {
+    const { open } = await import("@tauri-apps/plugin-dialog");
+    return open({
+      multiple: false,
+      title: "a plugin archive",
+      filters: [{ name: "plugin archive", extensions: ["zip"] }],
+    });
   });
   if (typeof picked !== "string" || !picked) return;
 

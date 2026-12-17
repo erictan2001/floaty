@@ -16,7 +16,7 @@
 import { listen } from "@tauri-apps/api/event";
 import { allPlugins, loadPlugins } from "./widgets/plugin";
 import { crossCheckPlugins, manifestEntries } from "./widgets/pluginManifest";
-import { startHeartbeat, watchSettings } from "./widgets/lib";
+import { currentSettings, onSettings, startHeartbeat, watchSettings } from "./widgets/lib";
 import { log, mountErrorBar, showError } from "./settings/api";
 import { el } from "./settings/dom";
 import { PANES } from "./settings/panes";
@@ -26,6 +26,7 @@ import {
   reloadPlugins,
   reloadScenes,
   reloadWidgets,
+  syncExternalSettings,
 } from "./settings/store";
 import "./style.css";
 
@@ -178,8 +179,17 @@ try {
   show(paneFromHash());
   startHeartbeat("settings");
   // lib.ts keeps its own settings cache; `removeSelf` reads `confirm_remove`
-  // from it, and the desktop pane removes through that same helper.
+  // from it, and `onSettings` keeps `settings/store.ts` in step with external
+  // writers (Focus Flow, plugin toggles, first-run confirmation).
   watchSettings();
+  let skipFirstSettingsSync = true;
+  onSettings(() => {
+    if (skipFirstSettingsSync) {
+      skipFirstSettingsSync = false;
+      return;
+    }
+    syncExternalSettings(currentSettings());
+  });
   window.addEventListener("hashchange", () => {
     window.clearTimeout(redrawTimer);
     show(paneFromHash());

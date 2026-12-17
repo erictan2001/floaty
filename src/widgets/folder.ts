@@ -58,20 +58,20 @@ export function mountFolder(root: HTMLElement, id: string): () => void {
     // wave (see applyFloatieAnimation).
     applyFloatieAnimation(wrap, id, { x: px, y: py });
   };
-  const syncFloat = syncAnim;
   const offSettings = onSettings(syncAnim);
   let unlistenFolder: (() => void) | undefined;
   let cleanup: (() => void) | undefined;
   let disposed = false;
 
   /**
-   * Persist where the folder is. The place is already the record's (the session wrote it
-   * as it moved); this is the save that makes it the store's.
+   * Persist where the folder is. When expanded, persist `collapsedPos` rather than
+   * the temporary shifted panel position so unload/hide never relocates the folder icon.
    */
   const persist = () => {
     if (!rec) return;
     const s = floatie(rec);
-    s.place(px, py);
+    const target = expanded && collapsedPos ? collapsedPos : { x: px, y: py };
+    s.place(target.x, target.y);
     void s.commit();
   };
 
@@ -241,8 +241,10 @@ export function mountFolder(root: HTMLElement, id: string): () => void {
       tile.append(badge);
     }
     const x = document.createElement("button");
+    x.type = "button";
     x.className = "launcher-x";
     x.title = "Remove";
+    x.setAttribute("aria-label", "Remove folder");
     x.textContent = "×";
     x.addEventListener("pointerdown", (e) => e.stopPropagation());
     x.addEventListener("click", (e) => {
@@ -448,8 +450,10 @@ export function mountFolder(root: HTMLElement, id: string): () => void {
       input.select();
     });
     const shut = document.createElement("button");
+    shut.type = "button";
     shut.className = "fshut";
     shut.title = "Collapse";
+    shut.setAttribute("aria-label", "Collapse folder");
     shut.textContent = "–";
     shut.addEventListener("pointerdown", (e) => e.stopPropagation());
     shut.addEventListener("click", (e) => {
@@ -469,6 +473,7 @@ export function mountFolder(root: HTMLElement, id: string): () => void {
     }
     for (const it of items) {
       const b = document.createElement("button");
+      b.type = "button";
       b.className = "fitem";
       b.title = it.name;
       b.append(createItemVisual(it, false));
@@ -512,6 +517,7 @@ export function mountFolder(root: HTMLElement, id: string): () => void {
 
   const reload = async (): Promise<void> => {
     const r = await loadRecord(id);
+    if (disposed) return;
     if (!r) {
       wrap.remove();
       return;
@@ -527,18 +533,20 @@ export function mountFolder(root: HTMLElement, id: string): () => void {
       : [];
     try {
       const p = await floatie(r).position();
+      if (disposed) return;
       px = p.x;
       py = p.y;
     } catch {
       px = r.x;
       py = r.y;
     }
-    syncFloat();
+    syncAnim();
     render();
   };
 
   void (async () => {
     await reload();
+    if (disposed) return;
     // belt and braces with the builder flag: folders live under real apps
     enforceDesktopLayer();
     const r = rec;

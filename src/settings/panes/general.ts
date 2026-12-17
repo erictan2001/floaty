@@ -131,7 +131,7 @@ export const generalPane: Pane = {
       ),
       toggleCard(
         "Go quiet when idle",
-        "No key pressed and no mouse moved anywhere on the machine for the minutes below: the motion and the microphone capture stop, and start again the moment you are back.",
+        "No key pressed and no mouse moved anywhere on the machine for the minutes below: the motion and the system audio capture stop, and start again the moment you are back.",
         settings().quiet_when_idle,
         (on) => void updateSettings({ quiet_when_idle: on }, { now: true }),
       ),

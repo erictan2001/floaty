@@ -78,7 +78,17 @@ describe("Plugin Sandboxing and Scoped API", () => {
     };
     const scoped = createScopedPluginApi("malicious-plugin", mockBase);
 
-    const forbidden = ["floaty_delete", "floaty_install_plugin", "shell_execute", "evil_cmd"];
+    const forbidden = [
+      "floaty_delete",
+      "floaty_install_plugin",
+      "floaty_source",
+      "floaty_local_request",
+      "floaty_local_stream_open",
+      "floaty_local_stream_close",
+      "floaty_open_local_service",
+      "shell_execute",
+      "evil_cmd",
+    ];
 
     for (const cmd of forbidden) {
       await expect(scoped.invoke(cmd)).rejects.toThrow(
@@ -206,6 +216,44 @@ describe("Plugin Sandboxing and Scoped API", () => {
     emit({ payload: { streamId: "local-stream-2", error: "local stream answered HTTP 500" } });
     expect(onError).toHaveBeenCalledWith("local stream answered HTTP 500");
     clearWidgetScope("automous-2");
+  });
+
+  it("does not hijack or dispose foreign widget sessions when loading another record", async () => {
+    const ownRec = {
+      id: "trail-1",
+      kind: "automous",
+      x: 10,
+      y: 20,
+      w: 300,
+      h: 300,
+      on_top: false,
+      data: {},
+    };
+    const foreignRec = {
+      id: "app-1",
+      kind: "app",
+      x: 50,
+      y: 60,
+      w: 100,
+      h: 100,
+      on_top: false,
+      data: { name: "App" },
+    };
+    const api = pluginApi("automous", "trail-1");
+
+    vi.mocked(invoke).mockResolvedValueOnce(ownRec);
+    await api.record.load("trail-1");
+    vi.mocked(invoke).mockResolvedValueOnce(foreignRec);
+    const loadedForeign = await api.record.load("app-1");
+    expect(loadedForeign?.id).toBe("app-1");
+
+    // A listener subscribed via on("settings") must unsubscribe on clearWidgetScope
+    const settingsCb = vi.fn();
+    api.on("trail-1", "settings", settingsCb);
+    clearWidgetScope("trail-1");
+    const beforeCalls = settingsCb.mock.calls.length;
+    eventHandlers.get("floaty-settings-changed")?.({ payload: { gravity: 1000 } });
+    expect(settingsCb.mock.calls.length).toBe(beforeCalls);
   });
 });
 

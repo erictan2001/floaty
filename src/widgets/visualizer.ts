@@ -46,7 +46,7 @@ export function mountVisualizer(root: HTMLElement, id: string): () => void {
   wrap.className = "viz-wrap";
   wrap.innerHTML = `
     <canvas class="viz-canvas"></canvas>
-    <button class="icon-btn viz-x" title="Remove">\u00d7</button>
+    <button type="button" class="icon-btn viz-x" title="Remove" aria-label="Remove visualizer">\u00d7</button>
     <div class="viz-hint">click: bars / wave / dots</div>
   `;
   root.append(wrap);
@@ -221,6 +221,7 @@ export function mountVisualizer(root: HTMLElement, id: string): () => void {
     e.stopPropagation();
     mode = MODES[(MODES.indexOf(mode) + 1) % MODES.length];
     saveMode();
+    draw();
   });
   wrap.addEventListener("pointerdown", (e) => {
     if (e.button === 0) e.stopPropagation();
@@ -276,9 +277,20 @@ export function mountVisualizer(root: HTMLElement, id: string): () => void {
     // no title bar: the whole surface drags, and a click still cycles the mode
     floatie(rec).attachDrag(wrap);
     floatie(rec).watch();
-    const onBeforeUnload = () => {
+    let captureActive = false;
+    const startCapture = () => {
+      if (captureActive) return;
+      captureActive = true;
+      void invoke("floaty_audio_start", { fps: fps() }).catch(() => {
+        captureActive = false;
+      });
+    };
+    const stopCapture = () => {
+      if (!captureActive) return;
+      captureActive = false;
       void invoke("floaty_audio_stop").catch(() => undefined);
     };
+    const onBeforeUnload = () => stopCapture();
     window.addEventListener("beforeunload", onBeforeUnload);
     addPinMenu(wrap, () => rec);
 
@@ -287,23 +299,25 @@ export function mountVisualizer(root: HTMLElement, id: string): () => void {
     // widget asks for it again when input returns (a pause, not a switch that stays off).
     const syncCapture = () => {
       if (presenceIsQuiet()) {
-        void invoke("floaty_audio_stop").catch(() => undefined);
+        stopCapture();
       } else {
-        void invoke("floaty_audio_start", { fps: fps() }).catch(() => undefined);
+        startCapture();
       }
     };
     const onPresence = () => syncCapture();
     window.addEventListener("floaty-presence", onPresence);
     if (!presenceIsQuiet()) {
-      await invoke("floaty_audio_start", { fps: fps() }).catch(() => undefined);
+      startCapture();
     }
     // if nothing arrives and capture is not running, say why instead of looking
     // like a broken flat line (loopback capture needs a default render device)
     const probe = window.setTimeout(() => {
-      if (lastEvent) return;
+      if (lastEvent || disposed) return;
       void invoke<boolean>("floaty_audio_status")
         .then((running) => {
-          if (!running) wrap.querySelector(".viz-hint")!.textContent = "system audio unavailable";
+          if (!running && !disposed) {
+            wrap.querySelector(".viz-hint")!.textContent = "system audio unavailable";
+          }
         })
         .catch(() => undefined);
     }, 2500);
@@ -320,7 +334,7 @@ export function mountVisualizer(root: HTMLElement, id: string): () => void {
       window.removeEventListener("floaty-presence", onPresence);
       window.clearTimeout(probe);
       offSettings();
-      void invoke("floaty_audio_stop").catch(() => undefined);
+      stopCapture();
     };
     if (disposed) cleanup();
   })();

@@ -161,11 +161,21 @@ export function pathOf(rec: WidgetRecord): string {
  * is also the floor it clamps saved sizes to. The resize grip reads it here so the
  * grip and the saved record can never disagree.
  */
+/** Largest a resized record may get when the manifest has not answered. */
+const FALLBACK_MAX_SIZE: Size = { w: 4000, h: 4000 };
+
 export function minSizeFor(kind: string): Size {
   const min = entries.get(kind)?.min_size;
   return Array.isArray(min) && min.length === 2 && min.every((n) => num(n) !== undefined)
     ? { w: min[0], h: min[1] }
     : FALLBACK_MIN_SIZE;
+}
+
+export function maxSizeFor(kind: string): Size {
+  const max = entries.get(kind)?.max_size;
+  return Array.isArray(max) && max.length === 2 && max.every((n) => num(n) !== undefined)
+    ? { w: max[0], h: max[1] }
+    : FALLBACK_MAX_SIZE;
 }
 
 /**

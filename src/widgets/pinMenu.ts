@@ -46,6 +46,7 @@ export function addPinMenu(
     if (!rec) return;
     const menu = document.createElement("div");
     menu.className = "pin-menu";
+    menu.setAttribute("role", "menu");
 
     let dismissListener: ((ev: PointerEvent) => void) | undefined;
     let closeTimer: number | undefined;
@@ -75,6 +76,8 @@ export function addPinMenu(
     const addRow = (label: string, danger = false): HTMLElement => {
       const row = document.createElement("div");
       row.className = danger ? "pin-row pin-btn danger" : "pin-row pin-btn";
+      row.setAttribute("role", "menuitem");
+      row.tabIndex = 0;
       row.textContent = label;
       menu.append(row);
       return row;
@@ -121,7 +124,7 @@ export function addPinMenu(
       const renameRow = addRow("Rename…");
       renameRow.addEventListener("click", (ev) => {
         ev.stopPropagation();
-        void startRename(menu, rec, note).catch(() => {
+        void startRename(menu, rec, note, closeMenu).catch(() => {
           closeMenu();
         });
       });
@@ -192,6 +195,7 @@ function startRename(
   menu: HTMLElement,
   rec: WidgetRecord,
   note: (msg: string) => void,
+  closeMenu: () => void,
 ): Promise<void> {
   return new Promise<void>((resolve) => {
     const current = pathOf(rec);
@@ -199,6 +203,7 @@ function startRename(
     menu.textContent = "";
     const input = document.createElement("input");
     input.className = "pin-input";
+    input.setAttribute("aria-label", "New name");
     input.value = base;
     menu.append(input);
     const hint = document.createElement("div");
@@ -215,8 +220,7 @@ function startRename(
     let busy = false;
     const cleanup = (): void => {
       done = true;
-      menu.remove();
-      scheduleHitRectsUpdate();
+      closeMenu();
       resolve();
     };
     const finish = (commit: boolean): void => {

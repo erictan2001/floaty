@@ -127,6 +127,7 @@ interface PresenceReport {
 
 let host: HTMLElement | undefined;
 let status: HTMLElement | undefined;
+let drawSeq = 0;
 /** The last action's news, kept across a redraw so "opened the log folder" is
  *  still there after the refresh that follows it. */
 let message = "";
@@ -358,7 +359,9 @@ function presenceSection(presence: PresenceReport | null | undefined): HTMLEleme
 
 async function draw(): Promise<void> {
   if (!host || !host.isConnected) return;
-  host.innerHTML = "";
+  const seq = ++drawSeq;
+  const targetHost = host;
+  targetHost.innerHTML = "";
   status = undefined;
 
   // Refresh is the one action here a person presses on purpose; the maintenance
@@ -374,7 +377,7 @@ async function draw(): Promise<void> {
     action("open the log folder", openLogFolder, { cls: "pill ghost" }),
   );
   status = el("p", "set-sub set-status", message);
-  host.append(tools, status);
+  targetHost.append(tools, status);
 
   // The two reads are independent, so they go together: one round trip's latency for
   // both, and both ride the same refresh path the toolbar's button drives.
@@ -382,9 +385,9 @@ async function draw(): Promise<void> {
     safe("read diagnostics", () => invoke<DiagnosticsReport>("floaty_diagnostics")),
     safe("read presence", () => invoke<PresenceReport>("floaty_presence")),
   ]);
-  // A section switch or a data change can re-render the pane while this call is in
-  // flight, so the answer is only painted onto a host that is still the one asked.
-  if (!host || !host.isConnected) return;
+  // A section switch or a newer draw can supersede this call while it is in
+  // flight, so only the latest call for a still-connected host may paint.
+  if (seq !== drawSeq || host !== targetHost || !targetHost.isConnected) return;
   if (!report) {
     const failure = group("This app");
     failure.body.append(note("the report could not be read: floaty_diagnostics did not answer."));
@@ -520,6 +523,6 @@ export const diagnosticsPane: Pane = {
   hint: "The state a bug report needs: what the desktop is doing now, and the numbers behind it.",
   render(node) {
     host = node;
-    void draw();
+    return draw();
   },
 };

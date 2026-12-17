@@ -713,6 +713,15 @@ describe("hasPlace", () => {
     expect(hasPlace({ x: 10, y: 0 })).toBe(false);
   });
 
+  it("treats negative coordinates on left or top monitors as placed", () => {
+    expect(hasPlace({ x: -1200, y: 0 })).toBe(true);
+    expect(hasPlace({ x: 0, y: -600 })).toBe(true);
+    expect(hasPlace({ x: -800, y: -300 })).toBe(true);
+    const leftScreen = { x: -1920, y: 0, w: 1920, h: 1080 };
+    const saved = rec("left-1", "note", -1200, 0);
+    expect(plan([saved], { area: leftScreen, top: false }).moves).toEqual([]);
+  });
+
   it("is what plan reads, so a record it calls placed is not moved", () => {
     // The same question in both places: plan leaves it alone, and the predicate says so.
     const saved = rec("s", "note", 4, 400);

@@ -42,7 +42,7 @@ import {
   setWidgetSize,
   type WidgetRecord,
 } from "./lib";
-import { minSizeFor } from "./pluginManifest";
+import { maxSizeFor, minSizeFor } from "./pluginManifest";
 
 /** A pointer event, in whichever space this page reads it. */
 interface PointerAt {
@@ -136,10 +136,12 @@ export function resizedTo(
   curSY: number,
   minW: number,
   minH: number,
+  maxW = 4000,
+  maxH = 4000,
 ): { w: number; h: number } {
   return {
-    w: Math.max(minW, state.startW + (curSX - state.startSX)),
-    h: Math.max(minH, state.startH + (curSY - state.startSY)),
+    w: Math.min(maxW, Math.max(minW, state.startW + (curSX - state.startSX))),
+    h: Math.min(maxH, Math.max(minH, state.startH + (curSY - state.startSY))),
   };
 }
 
@@ -199,6 +201,8 @@ export class Floatie {
   private stopWatch: (() => void) | null = null;
   /** True while a plugin has stretched this slot over the desktop as scaffolding. */
   private transient = false;
+  /** True after `dispose()` ran while an active cross-monitor drag still owns pointer capture. */
+  private disposed = false;
   /** px of travel before a press counts as a drag. */
   private threshold = 4;
   /** The window's scale factor, for the modes where a position is physical px. */
@@ -478,6 +482,9 @@ export class Floatie {
                 // the click lands in the same gesture; drop the guard right after
                 window.setTimeout(() => this.stopSwallowing(), 350);
               }
+              if (this.disposed && sessions.get(this.rec.id) === this) {
+                sessions.delete(this.rec.id);
+              }
             }
           })();
         };
@@ -530,51 +537,78 @@ export class Floatie {
       e.stopPropagation();
       e.preventDefault();
       const min = minSizeFor(this.rec.kind);
+      const max = maxSizeFor(this.rec.kind);
       notifyDragging(true);
       // a resize is a gesture like a drag: snapshot the record before the first move
       void invoke("floaty_gesture_begin", { label: "resize", ids: [this.rec.id] }).catch(
         () => undefined,
       );
+
+      let ended = false;
+      let ready = false;
+      let scale = this.scale;
+      const start = pointerAt(e);
+      let state: ResizeState = {
+        startW: el.offsetWidth,
+        startH: el.offsetHeight,
+        startSX: start.x,
+        startSY: start.y,
+      };
+      const onMove = (ev: PointerEvent) => {
+        if (!ready || ended) return;
+        const at = pointerAt(ev);
+        const { w, h } = resizedTo(state, at.x, at.y, min.w, min.h, max.w, max.h);
+        setWidgetSize(this.rec.id, w, h, scale);
+      };
+      const onUp = () => {
+        if (ended) return;
+        ended = true;
+        window.removeEventListener("pointermove", onMove);
+        window.removeEventListener("pointerup", onUp);
+        window.removeEventListener("pointercancel", onUp);
+        window.removeEventListener("floaty-cancel-drag", onUp);
+        notifyDragging(false);
+        if (ready) {
+          this.size(el.offsetWidth, el.offsetHeight, scale);
+          void this.commit().finally(() => {
+            void invoke("floaty_gesture_end").catch(() => undefined);
+          });
+        } else {
+          void invoke("floaty_gesture_end").catch(() => undefined);
+        }
+      };
+      // Register release/cancel listeners synchronously so a fast release before
+      // `readScale()` resolves cannot leak listeners or leave dragging stuck true.
+      window.addEventListener("pointermove", onMove);
+      window.addEventListener("pointerup", onUp);
+      window.addEventListener("pointercancel", onUp);
+      window.addEventListener("floaty-cancel-drag", onUp);
+
       void (async () => {
         const overlay = isOverlayMode();
         await this.readScale();
-        const scale = this.scale;
+        if (ended) return;
+        scale = this.scale;
         let startW = el.offsetWidth;
         let startH = el.offsetHeight;
         if (!overlay) {
           try {
             const sz = await appWin.innerSize();
+            if (ended) return;
             startW = sz.width / scale;
             startH = sz.height / scale;
           } catch {
+            onUp();
             return;
           }
         }
-        const start = pointerAt(e);
-        const state: ResizeState = {
+        state = {
           startW,
           startH,
           startSX: start.x,
           startSY: start.y,
         };
-        const onMove = (ev: PointerEvent) => {
-          const at = pointerAt(ev);
-          const { w, h } = resizedTo(state, at.x, at.y, min.w, min.h);
-          setWidgetSize(this.rec.id, w, h, scale);
-        };
-        const onUp = () => {
-          window.removeEventListener("pointermove", onMove);
-          window.removeEventListener("pointerup", onUp);
-          window.removeEventListener("pointercancel", onUp);
-          notifyDragging(false);
-          this.size(el.offsetWidth, el.offsetHeight, scale);
-          void this.commit().finally(() => {
-            void invoke("floaty_gesture_end").catch(() => undefined);
-          });
-        };
-        window.addEventListener("pointermove", onMove);
-        window.addEventListener("pointerup", onUp);
-        window.addEventListener("pointercancel", onUp);
+        ready = true;
       })();
     });
   }
@@ -582,13 +616,16 @@ export class Floatie {
   /** Stop watching this floatie and forget it (the overlay unmounting its slot). */
   dispose(): void {
     this.stopWatch?.();
+    // If this window's slot was unmounted during an active cross-monitor drag,
+    // `document.body` here still owns pointer capture and the window `pointermove`/`pointerup`
+    // listeners that drive the drag to completion. Preserve capture and drag state until `onUp`
+    // finishes; otherwise clean up immediately.
+    if (this.drag?.active) {
+      this.disposed = true;
+      return;
+    }
     this.stopSwallowing();
     this.releaseCapture();
-    // Unmounted mid-gesture (a screen handover drops the old slot while the
-    // button is still down): the release handler lives on, but say so now — a
-    // close that never comes leaves the page in drag state and the merge
-    // preview on screen.
-    if (this.drag?.active) notifyDragging(false);
     this.drag = null;
     sessions.delete(this.rec.id);
   }

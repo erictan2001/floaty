@@ -33,9 +33,11 @@ export function makeBar(title: string, onClose: () => void): HTMLElement {
   label.className = "bar-title";
   label.textContent = title;
   const close = document.createElement("button");
+  close.type = "button";
   close.className = "icon-btn";
   close.textContent = "\u00d7";
   close.title = "Remove widget";
+  close.setAttribute("aria-label", `Remove ${title}`);
   close.addEventListener("pointerdown", (e) => e.stopPropagation());
   close.addEventListener("click", (e) => {
     e.stopPropagation();

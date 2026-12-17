@@ -140,10 +140,14 @@ export function applyFloatieAnimation(
   logDecision(ripple > 0 ? `${mode} #${ripple}` : mode);
 }
 
-// Re-apply animation when machine presence changes
+// Re-apply animation when machine presence changes — target the inner `.launcher`/`.folder`
+// element where the CSS animation selectors live, leaving non-icon slots untouched.
 onPresenceChange(() => {
   for (const slot of overlaySlots.values()) {
-    applyFloatieAnimation(slot.element, slot.id, { x: slot.x, y: slot.y });
+    const inner = slot.element.querySelector<HTMLElement>(".launcher, .folder");
+    if (inner) {
+      applyFloatieAnimation(inner, slot.id, { x: slot.x, y: slot.y });
+    }
   }
 });
 

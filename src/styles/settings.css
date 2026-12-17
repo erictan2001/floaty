@@ -274,13 +274,6 @@ body.settings-page {
   color: #fff;
   box-shadow: none;
 }
-/* a list of cards with no section label of its own */
-.set-list {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  margin-bottom: 22px;
-}
 /* a list that scrolls inside its pane instead of pushing the page down */
 .set-scroll {
   display: flex;

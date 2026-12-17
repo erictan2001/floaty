@@ -54,7 +54,7 @@ export function mountLauncher(root: HTMLElement, id: string, kind: string = "app
   const wrap = document.createElement("div");
   wrap.className = `launcher idle-hidden kind-${kind}`;
   wrap.innerHTML = `
-    <button class="launcher-x" title="Remove">\u00d7</button>
+    <button class="launcher-x" type="button" title="Remove" aria-label="Remove item">\u00d7</button>
     <div class="tile"><span></span></div>
     <div class="launcher-name"></div>
   `;
@@ -77,7 +77,6 @@ export function mountLauncher(root: HTMLElement, id: string, kind: string = "app
   let others: LayoutItem[] = [];
   let last = performance.now();
   let clickTimer: number | undefined;
-  let suppressClickUntil = 0;
   // physics state that has to survive between frames (see widgets/physics.ts)
   let restTime = 0;
   let restingOn: string | null = null;
@@ -92,7 +91,6 @@ export function mountLauncher(root: HTMLElement, id: string, kind: string = "app
     // where the icons are, or it scatters instead of travelling.
     applyFloatieAnimation(wrap, id, { x, y });
   };
-  const syncFloat = syncAnim;
   // one consumer instead of a second settings listener: this runs after the
   // cached settings are updated, and once as soon as the first fetch lands
   const offSettings = onSettings(syncAnim);
@@ -185,6 +183,7 @@ export function mountLauncher(root: HTMLElement, id: string, kind: string = "app
 
   void (async () => {
     rec = await loadRecord(id);
+    if (disposed) return;
     if (!rec) {
       wrap.remove();
       return;
@@ -232,6 +231,7 @@ export function mountLauncher(root: HTMLElement, id: string, kind: string = "app
         reasked = true;
         invoke<string>("floaty_icon", { id })
           .then((fresh) => {
+            if (disposed) return;
             if (fresh && fresh !== "none" && fresh !== url) {
               if (rec) rec.data["icon"] = fresh;
               applyIcon(fresh);
@@ -252,6 +252,7 @@ export function mountLauncher(root: HTMLElement, id: string, kind: string = "app
     if (iconIsMissing(cachedIcon)) {
       invoke<string>("floaty_icon", { id: rec.id })
         .then((hiRes) => {
+          if (disposed) return;
           if (hiRes && hiRes !== "none") {
             if (rec) rec.data["icon"] = hiRes;
             applyIcon(hiRes);
@@ -263,6 +264,7 @@ export function mountLauncher(root: HTMLElement, id: string, kind: string = "app
     void listen<string>("floaty-icon-refreshed", (e) => {
       if (e.payload === id) {
         void loadRecord(id).then((r) => {
+          if (disposed) return;
           if (
             r &&
             typeof r.data["icon"] === "string" &&
@@ -290,16 +292,20 @@ export function mountLauncher(root: HTMLElement, id: string, kind: string = "app
     const session = floatie(rec);
     try {
       const p = await session.position();
+      if (disposed) return;
       x = p.x;
       y = p.y;
     } catch {
+      if (disposed) return;
       x = rec.x;
       y = rec.y;
     }
     ready = true;
     try {
       mon = await monitorArea();
+      if (disposed) return;
     } catch {
+      if (disposed) return;
       /* defaults */
     }
     // The drag is the session's: one gesture for every kind, with what this tile does
@@ -337,7 +343,7 @@ export function mountLauncher(root: HTMLElement, id: string, kind: string = "app
         restingOn = null;
         restTime = 0;
         bounces = 0;
-        syncFloat();
+        syncAnim();
         wrap.classList.add("rest");
         stopAnimation();
         // Group mode: the backend merges us into whatever icon or folder we landed on,
@@ -355,7 +361,7 @@ export function mountLauncher(root: HTMLElement, id: string, kind: string = "app
     // fall in from the top on arrival as before
     vy = 0;
     settled = rec.data["pinned"] === true;
-    syncFloat();
+    syncAnim();
     if (settled) {
       wrap.classList.add("rest");
     } else {
@@ -377,6 +383,7 @@ export function mountLauncher(root: HTMLElement, id: string, kind: string = "app
       window.removeEventListener("beforeunload", onBeforeUnload);
       document.removeEventListener("visibilitychange", onVisibility);
       unlistenIcon?.();
+      unlistenIcon = undefined;
       stopAnimation();
       stopSupportWatch();
       if (clickTimer !== undefined) {
@@ -398,7 +405,7 @@ export function mountLauncher(root: HTMLElement, id: string, kind: string = "app
     restTime = 0;
     bounces = 0;
     restingOn = null;
-    syncFloat();
+    syncAnim();
     wrap.classList.remove("rest");
     vy = 0;
     vx += (Math.random() - 0.5) * 60;
@@ -410,7 +417,7 @@ export function mountLauncher(root: HTMLElement, id: string, kind: string = "app
     restTime = 0;
     bounces = 0;
     restingOn = null;
-    syncFloat();
+    syncAnim();
     wrap.classList.remove("rest");
     vy = -420;
     vx += (Math.random() - 0.5) * 120;
@@ -423,14 +430,13 @@ export function mountLauncher(root: HTMLElement, id: string, kind: string = "app
     settled = true;
     restingOn = null;
     restTime = 0;
-    syncFloat();
+    syncAnim();
     wrap.classList.add("rest");
     persist();
     stopAnimation();
   };
   wrap.addEventListener("click", (e) => {
     e.stopPropagation();
-    if (performance.now() < suppressClickUntil) return; // was a drag, not a tap
     // single-click action from settings (cancelled if a double-click follows)
     window.clearTimeout(clickTimer);
     clickTimer = window.setTimeout(() => {
@@ -470,7 +476,7 @@ export function mountLauncher(root: HTMLElement, id: string, kind: string = "app
   const goToRest = (on: string | null): void => {
     settled = true;
     restingOn = on;
-    syncFloat();
+    syncAnim();
     wrap.classList.add("rest");
     persist();
     stopAnimation();
@@ -504,7 +510,7 @@ export function mountLauncher(root: HTMLElement, id: string, kind: string = "app
     restingOn = null;
     restTime = 0;
     bounces = 0;
-    syncFloat();
+    syncAnim();
     wrap.classList.remove("rest");
     startAnimation();
   };
@@ -552,6 +558,8 @@ export function mountLauncher(root: HTMLElement, id: string, kind: string = "app
   return () => {
     disposed = true;
     offSettings();
+    unlistenIcon?.();
+    unlistenIcon = undefined;
     cleanup?.();
   };
 }

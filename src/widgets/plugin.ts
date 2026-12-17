@@ -296,20 +296,36 @@ const forwarding = new Set<PluginEventName>();
 function ensureForwarded(name: PluginEventName): void {
   if (forwarding.has(name)) return;
   forwarding.add(name);
-  const source = FORWARDED.find(([pluginName]) => pluginName === name)?.[1];
-  if (!source) return;
-  void listen(source, (event) => {
+  const dispatch = (payload: unknown) => {
     for (const scope of scopes.values()) {
       const handlers = scope.listeners.get(name);
       if (!handlers) continue;
       for (const handler of handlers) {
         try {
-          handler(event.payload);
+          handler(payload);
         } catch (err) {
           widgetApi.log(`[plugin] a "${name}" listener threw: ${String(err)}`);
         }
       }
     }
+  };
+  // Settings must go through `onSettings` (never a second `listen("floaty-settings-changed")`)
+  // so floaty's own settings cache is always updated before plugin handlers run.
+  if (name === "settings") {
+    let initial = true;
+    floaty.onSettings(() => {
+      if (initial) {
+        initial = false;
+        return;
+      }
+      dispatch(floaty.currentSettings());
+    });
+    return;
+  }
+  const source = FORWARDED.find(([pluginName]) => pluginName === name)?.[1];
+  if (!source) return;
+  void listen(source, (event) => {
+    dispatch(event.payload);
   }).catch((e: unknown) => widgetApi.log(`[plugin] could not follow "${name}": ${String(e)}`));
 }
 
@@ -776,11 +792,6 @@ export const ALLOWED_PLUGIN_COMMANDS: ReadonlySet<string> = new Set([
   "floaty_overlay_area",
   "floaty_update_hit_rects",
   "floaty_heartbeat",
-  "floaty_source",
-  "floaty_local_request",
-  "floaty_local_stream_open",
-  "floaty_local_stream_close",
-  "floaty_open_local_service",
 ]);
 
 /** Wrap an API surface with access controls for third-party plugins. */
@@ -806,7 +817,7 @@ export function createScopedPluginApi(kind: string, baseApi: WidgetApi): WidgetA
 }
 
 /** The api to hand a plugin of this kind: the surface its manifest promised. */
-export function pluginApi(kind: string): WidgetApi {
+export function pluginApi(kind: string, widgetId?: string): WidgetApi {
   const entry = installedEntries().find((candidate) => candidate.id === kind);
   const version = entry?.api_version ?? WIDGET_API_VERSION;
   const base =
@@ -822,24 +833,47 @@ export function pluginApi(kind: string): WidgetApi {
   const isBuiltin = BUILTINS.some((p) => p.kind === kind);
   if (!isBuiltin) {
     let scoped = createScopedPluginApi(kind, base);
-    // a source is named by the manifest, so the member exists only for a plugin that declares one
-    if (version >= 3 && entry && entry.sources.length > 0) {
-      const invokeScoped = scoped.invoke;
+    if (widgetId) {
+      const ownerId = widgetId;
+      const scope = scopeOf(ownerId);
       scoped = {
         ...scoped,
-        source: (name: string) => invokeScoped<string>("floaty_source", { kind, name }),
+        record: {
+          load: async (id) => {
+            const rec = await floaty.loadRecord(id);
+            // Only hold the plugin widget's own record so loading foreign floaties
+            // (e.g. trail arranging icons) never hijacks or disposes their sessions.
+            if (rec && rec.id === ownerId) held.set(rec.id, rec);
+            return rec;
+          },
+          save: floaty.saveRecord,
+        },
+        onSettings: (cb) => {
+          const off = floaty.onSettings(cb);
+          scope.cleanups.add(off);
+          return () => {
+            scope.cleanups.delete(off);
+            off();
+          };
+        },
+      };
+    }
+    // a source is named by the manifest, so the member exists only for a plugin that declares one
+    if (version >= 3 && entry && entry.sources.length > 0) {
+      scoped = {
+        ...scoped,
+        source: (name: string) => base.invoke<string>("floaty_source", { kind, name }),
       };
     }
     if (version >= 5 && entry && entry.local_services.length > 0) {
       const declared = entry.local_services;
-      const invokeScoped = scoped.invoke;
       scoped = {
         ...scoped,
         localService: (name: string) => {
           if (!declared.includes(name)) {
             throw new Error(`${kind} declares no local service named "${name}" in plugin.json`);
           }
-          return createLocalServiceClient(kind, name, invokeScoped);
+          return createLocalServiceClient(kind, name, base.invoke);
         },
       };
     }

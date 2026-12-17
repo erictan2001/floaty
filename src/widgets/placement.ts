@@ -144,7 +144,7 @@ export function clampTo(area: Area, box: Box, margin = GRID.edge): { x: number; 
  * a widget arriving — used to ask it separately and could drift apart.
  */
 export function hasPlace(rec: { x: number; y: number }): boolean {
-  return rec.x > 10 || rec.y > 10;
+  return rec.x < 0 || rec.y < 0 || rec.x > 10 || rec.y > 10;
 }
 
 /** One floatie to place, and what is already on the desktop. */

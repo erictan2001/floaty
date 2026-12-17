@@ -58,7 +58,7 @@ export function mountSysmon(root: HTMLElement, id: string): () => void {
   wrap.innerHTML = `
     <div class="sysmon-top">
       <span class="sysmon-title">system</span>
-      <button class="icon-btn sysmon-x" title="Remove">\u00d7</button>
+      <button type="button" class="icon-btn sysmon-x" title="Remove" aria-label="Remove system monitor">\u00d7</button>
     </div>
     <div class="sysmon-metrics">
       <div class="sysmon-metric" data-metric="cpu">
@@ -274,30 +274,41 @@ export function mountSysmon(root: HTMLElement, id: string): () => void {
     floatie(rec).attachDrag(wrap);
     floatie(rec).watch();
     addPinMenu(wrap, () => rec);
-    const onBeforeUnload = () => {
+    let samplingActive = false;
+    const startSampling = () => {
+      if (samplingActive) return;
+      samplingActive = true;
+      void invoke("floaty_sysmon_start", { intervalMs: interval() }).catch(() => {
+        samplingActive = false;
+      });
+    };
+    const stopSampling = () => {
+      if (!samplingActive) return;
+      samplingActive = false;
       void invoke("floaty_sysmon_stop").catch(() => undefined);
     };
+    const onBeforeUnload = () => stopSampling();
     window.addEventListener("beforeunload", onBeforeUnload);
 
     const syncSampling = () => {
       if (presenceIsQuiet()) {
-        void invoke("floaty_sysmon_stop").catch(() => undefined);
+        stopSampling();
       } else {
-        void invoke("floaty_sysmon_start", { intervalMs: interval() }).catch(() => undefined);
+        startSampling();
       }
     };
     const offPresence = onPresenceChange(syncSampling);
     if (!presenceIsQuiet()) {
-      await invoke("floaty_sysmon_start", { intervalMs: interval() }).catch(() => undefined);
+      startSampling();
     }
     // if no sample lands and the backend says it is not sampling, say so rather
     // than showing dashes forever (GPU performance counters can be unavailable)
     const probe = window.setTimeout(
       () => {
-        if (latest) return;
+        if (latest || disposed) return;
         void invoke<boolean>("floaty_sysmon_status")
           .then((running) => {
-            if (!running) foot.textContent = "sampler unavailable on this system";
+            if (!running && !disposed) foot.textContent = "sampler unavailable on this system";
           })
           .catch(() => undefined);
       },
@@ -314,7 +325,7 @@ export function mountSysmon(root: HTMLElement, id: string): () => void {
       window.clearTimeout(probe);
       offPresence();
       offSettings();
-      void invoke("floaty_sysmon_stop").catch(() => undefined);
+      stopSampling();
     };
     if (disposed) cleanup();
   })();

@@ -17,7 +17,16 @@ import { el } from "./settings/dom";
 
 /** The action a command hit carries to execute. */
 export interface PaletteAction {
-  kind: "tidy" | "undo" | "redo" | "note" | "scene_save" | "scene_apply";
+  kind:
+    | "tidy"
+    | "undo"
+    | "redo"
+    | "note"
+    | "scene_save"
+    | "scene_apply"
+    | "focus_start"
+    | "focus_pause"
+    | "focus_stop";
   payload?: string;
 }
 

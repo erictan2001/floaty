@@ -15,6 +15,8 @@ let hideTimer: number | undefined;
 export function mountErrorBar(host: HTMLElement): void {
   bar = document.createElement("div");
   bar.className = "error-bar";
+  bar.setAttribute("role", "alert");
+  bar.setAttribute("aria-live", "polite");
   host.prepend(bar);
 }
 
@@ -24,6 +26,8 @@ export function showError(msg: string): void {
   if (!bar) {
     bar = document.createElement("div");
     bar.className = "error-bar";
+    bar.setAttribute("role", "alert");
+    bar.setAttribute("aria-live", "polite");
     document.body.prepend(bar);
   }
   bar.textContent = msg;

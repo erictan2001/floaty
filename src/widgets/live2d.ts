@@ -27,6 +27,7 @@ import {
   refreshSettings,
   removeSelf,
   saveRecord,
+  toWindow,
   watchPluginEnabled,
   type MonitorArea,
   type WidgetRecord,
@@ -192,8 +193,10 @@ export function mountLive2D(root: HTMLElement, id: string): () => void {
   const canvas = document.createElement("canvas");
   wrap.append(canvas);
   const x = document.createElement("button");
+  x.type = "button";
   x.className = "icon-btn live2d-x";
   x.title = "Remove";
+  x.setAttribute("aria-label", "Remove Live2D widget");
   x.textContent = "×";
   x.addEventListener("pointerdown", (e) => e.stopPropagation());
   wrap.append(x);
@@ -290,17 +293,22 @@ export function mountLive2D(root: HTMLElement, id: string): () => void {
    * also what stops it expanding over the boundary: past the desktop edge the
    * zoom simply stops growing (and the widget is nudged back into view).
    */
-  const applyZoom = async (requested: number): Promise<void> => {
+  const applyZoom = async (requested: number, opts?: { persist?: boolean }): Promise<void> => {
     try {
       mon = await monitorArea();
     } catch {
       /* keep the last known area */
     }
+    if (disposed) return;
+    const prevW = boxW;
+    const prevH = boxH;
+    const prevScale = modelScale;
     const { scale, w, h } = boxFor(requested, mon);
     boxW = w;
     boxH = h;
     modelScale = scale;
     const factor = await appWin.scaleFactor().catch(() => 1);
+    if (disposed) return;
     if (factor > 0) winScale = factor;
     const s = session();
     s?.size(w, h, factor);
@@ -308,6 +316,7 @@ export function mountLive2D(root: HTMLElement, id: string): () => void {
     try {
       if (s) {
         const cur = await s.position();
+        if (disposed) return;
         const p = fitInside(cur, { w, h }, mon);
         if (p.x !== cur.x || p.y !== cur.y) {
           // the same scale the old `setLogicalPos` used in window mode
@@ -319,12 +328,21 @@ export function mountLive2D(root: HTMLElement, id: string): () => void {
     } catch {
       /* keep */
     }
+    if (disposed) return;
     // the wrap needs a layout pass before it reports its new size
     requestAnimationFrame(() => {
+      if (disposed) return;
       pixiApp?.resize();
       if (currentModel) fitModel(currentModel);
     });
-    saveGeometry({ scale, w, h, ...moved });
+    const changed =
+      w !== prevW ||
+      h !== prevH ||
+      Math.abs(scale - prevScale) > 0.001 ||
+      Object.keys(moved).length > 0;
+    if (opts?.persist !== false || changed) {
+      saveGeometry({ scale, w, h, ...moved });
+    }
   };
 
   /** Focus the model toward a point in logical window pixels (can be negative or outside the window) */
@@ -422,8 +440,11 @@ export function mountLive2D(root: HTMLElement, id: string): () => void {
     }
   };
 
+  let loadGen = 0;
+
   const showModel = async (url: string): Promise<void> => {
-    if (!pixiApp) return;
+    if (!pixiApp || disposed) return;
+    const gen = ++loadGen;
     boostActivity(2500);
     invoke("floaty_log", { msg: `[live2d/${id}] showModel: ${url}` }).catch(() => undefined);
     if (currentModel) {
@@ -437,6 +458,14 @@ export function mountLive2D(root: HTMLElement, id: string): () => void {
     }
     try {
       const model = await Live2DModel.from(url, { autoInteract: false, autoUpdate: false });
+      if (disposed || gen !== loadGen || !pixiApp) {
+        try {
+          model.destroy();
+        } catch {
+          /* ignore */
+        }
+        return;
+      }
       currentModel = model;
       pixiApp.stage.addChild(model);
       fitModel(model);
@@ -445,6 +474,7 @@ export function mountLive2D(root: HTMLElement, id: string): () => void {
         () => undefined,
       );
     } catch (err) {
+      if (disposed || gen !== loadGen) return;
       invoke("floaty_log", { msg: `[live2d/${id}] model load failed: ${String(err)}` }).catch(
         () => undefined,
       );
@@ -463,6 +493,7 @@ export function mountLive2D(root: HTMLElement, id: string): () => void {
 
   void (async () => {
     const rec = await loadRecord(id);
+    if (disposed) return;
     if (!rec) {
       wrap.remove();
       return;
@@ -479,7 +510,7 @@ export function mountLive2D(root: HTMLElement, id: string): () => void {
     boxW = storedW > 0 ? storedW : Math.round(BASE_W * modelScale);
     boxH = storedH > 0 ? storedH : Math.round(BASE_H * modelScale);
     // clamp the box (and the position) to the desktop before the model loads
-    void applyZoom(modelScale);
+    void applyZoom(modelScale, { persist: false });
     x.addEventListener("click", (e) => {
       e.stopPropagation();
       if (trackingTimer) window.clearInterval(trackingTimer);
@@ -498,6 +529,7 @@ export function mountLive2D(root: HTMLElement, id: string): () => void {
 
     try {
       await ensureLive2DCore();
+      if (disposed) return;
       PIXI.settings.SCALE_MODE = PIXI.SCALE_MODES.LINEAR;
       PIXI.settings.MIPMAP_TEXTURES = PIXI.MIPMAP_MODES.POW2;
       const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
@@ -618,8 +650,9 @@ export function mountLive2D(root: HTMLElement, id: string): () => void {
           );
           if (!pos || !currentModel || dragging || performance.now() < interactUntil) return;
           const slot = isOverlayMode() ? overlaySlots.get(id) : undefined;
-          const slotX = slot ? slot.x : wrap.getBoundingClientRect().left;
-          const slotY = slot ? slot.y : wrap.getBoundingClientRect().top;
+          const localSlot = slot ? toWindow(slot.x, slot.y) : undefined;
+          const slotX = localSlot ? localSlot.x : wrap.getBoundingClientRect().left;
+          const slotY = localSlot ? localSlot.y : wrap.getBoundingClientRect().top;
           const relX = isOverlayMode() ? pos.rel_x - slotX : pos.rel_x;
           const relY = isOverlayMode() ? pos.rel_y - slotY : pos.rel_y;
           const dist = Math.hypot(relX - lastRelX, relY - lastRelY);

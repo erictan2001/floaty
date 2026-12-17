@@ -68,9 +68,11 @@ export function mountClock(root: HTMLElement, id: string): () => void {
   const row = document.createElement("div");
   row.className = "pomo-row";
   const startBtn = document.createElement("button");
+  startBtn.type = "button";
   startBtn.className = "pill";
   startBtn.textContent = "start";
   const resetBtn = document.createElement("button");
+  resetBtn.type = "button";
   resetBtn.className = "pill ghost";
   resetBtn.textContent = "reset";
   for (const b of [startBtn, resetBtn]) {
@@ -210,13 +212,16 @@ export function mountClock(root: HTMLElement, id: string): () => void {
   focusInput.min = "1";
   focusInput.max = "180";
   focusInput.title = "Focus minutes";
+  focusInput.setAttribute("aria-label", "Focus minutes");
   const breakInput = document.createElement("input");
   breakInput.className = "pomo-num";
   breakInput.type = "number";
   breakInput.min = "1";
   breakInput.max = "60";
   breakInput.title = "Break minutes";
+  breakInput.setAttribute("aria-label", "Break minutes");
   const saveEdit = document.createElement("button");
+  saveEdit.type = "button";
   saveEdit.className = "pill small";
   saveEdit.textContent = "set";
   editRow.append(focusInput, breakInput, saveEdit);
@@ -265,9 +270,11 @@ export function mountClock(root: HTMLElement, id: string): () => void {
     });
   }
 
+  let disposed = false;
+
   void (async () => {
     const rec = await loadRecord(id);
-    if (!rec) return;
+    if (!rec || disposed) return;
     wrap.prepend(makeBar("clock", () => void removeSelf(rec)));
     // the bar is not a handle of its own any more: a press anywhere on the panel
     // drags, and the buttons and inputs below keep their own behaviour
@@ -286,6 +293,7 @@ export function mountClock(root: HTMLElement, id: string): () => void {
     if (fs > 0) focusS = fs;
     if (bs > 0) breakS = bs;
     await refresh();
+    if (disposed) return;
     render();
     // restore saved size
     const w = typeof rec.data["w"] === "number" ? (rec.data["w"] as number) : 0;
@@ -293,18 +301,19 @@ export function mountClock(root: HTMLElement, id: string): () => void {
     if (w > 100 && h > 100) {
       try {
         const s = await appWin.scaleFactor();
+        if (disposed) return;
         const k = s > 0 ? s : 1;
         floatie(rec).size(Math.min(w, 1400), Math.min(h, 1400), k);
       } catch {
         /* keep default size */
       }
     }
+    if (disposed) return;
     floatie(rec).resizeHandle(wrap);
     floatie(rec).watch();
   })();
 
   // One listener per clock, and every timer it started, disposed on unmount.
-  let disposed = false;
   let stopFocusListen: (() => void) | undefined;
   void listen<FocusView>("floaty-focus-changed", (event) => {
     applyView(event.payload);

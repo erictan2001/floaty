@@ -135,22 +135,20 @@ export const live2dPlugin: FloatyPlugin = {
 
   // lazy: keeps pixi out of every other widget window. Core MUST load
   // before the import — cubism2 throws at module evaluation without it.
-  mount: (root, id) => {
-    void (async () => {
-      try {
-        await ensureLive2DCore();
-        const m = await import("./live2d");
-        m.mountLive2D(root, id);
-      } catch (e) {
-        invoke("floaty_log", { msg: `[webview live2d/${id}] mount failed: ${String(e)}` }).catch(
-          () => undefined,
-        );
-        const f = document.createElement("div");
-        f.className = "live2d-failed";
-        f.textContent = "live2d failed to load";
-        root.append(f);
-      }
-    })();
+  mount: async (root, id) => {
+    try {
+      await ensureLive2DCore();
+      const m = await import("./live2d");
+      return m.mountLive2D(root, id);
+    } catch (e) {
+      invoke("floaty_log", { msg: `[webview live2d/${id}] mount failed: ${String(e)}` }).catch(
+        () => undefined,
+      );
+      const f = document.createElement("div");
+      f.className = "live2d-failed";
+      f.textContent = "live2d failed to load";
+      root.append(f);
+    }
   },
 
   describe: (rec: PluginRecord) => {
@@ -161,6 +159,7 @@ export const live2dPlugin: FloatyPlugin = {
   renderWidgetControls: (card, rec, ctx, deleteBtn) => {
     const sel = document.createElement("select");
     sel.className = "select mini";
+    sel.setAttribute("aria-label", "Live2D model");
     const cur = typeof rec.data["model"] === "string" ? (rec.data["model"] as string) : "";
 
     const populate = () => {
@@ -258,6 +257,7 @@ export const live2dPlugin: FloatyPlugin = {
     };
 
     const browse = document.createElement("button");
+    browse.type = "button";
     browse.className = "pill small";
     browse.textContent = "browse";
     browse.addEventListener("click", async () => {
@@ -279,6 +279,7 @@ export const live2dPlugin: FloatyPlugin = {
     });
 
     const scanBtn = document.createElement("button");
+    scanBtn.type = "button";
     scanBtn.className = "pill small ghost";
     scanBtn.textContent = "scan";
     scanBtn.addEventListener("click", () => void runScan());

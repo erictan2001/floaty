@@ -90,9 +90,18 @@ export async function loadSettings(): Promise<void> {
 }
 
 export async function reloadWidgets(): Promise<void> {
-  const list = (await safe("load floaties", () => invoke<WidgetRecord[]>("floaty_list"))) ?? [];
-  if (JSON.stringify(list) === JSON.stringify(widgetState)) return;
+  const list = await safe("load floaties", () => invoke<WidgetRecord[]>("floaty_list"));
+  if (!list || JSON.stringify(list) === JSON.stringify(widgetState)) return;
   widgetState = list;
+  notify();
+}
+
+/** Merge settings pushed externally (Focus Flow, plugin toggles, first-run guard)
+ *  so the Settings window never saves stale values over backend changes. */
+export function syncExternalSettings(fresh: FloatSettings): void {
+  const next: FloatSettings = { ...DEFAULT_SETTINGS, ...fresh };
+  if (JSON.stringify(next) === JSON.stringify(settingsState)) return;
+  settingsState = next;
   notify();
 }
 

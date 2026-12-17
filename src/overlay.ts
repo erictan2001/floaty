@@ -11,6 +11,7 @@ import {
   monitorArea,
   monitorAt,
   onMyScreen,
+  onSettings,
   physicalToVirtual,
   overlaySlots,
   presenceIsQuiet,
@@ -149,6 +150,9 @@ async function firstRunGuard(root: HTMLElement): Promise<void> {
 
     const card = document.createElement("div");
     card.className = "first-run-guard";
+    card.setAttribute("role", "dialog");
+    card.setAttribute("aria-modal", "true");
+    card.setAttribute("aria-labelledby", "first-run-title");
     dress(card, {
       position: "fixed",
       left: "50%",
@@ -180,6 +184,7 @@ async function firstRunGuard(root: HTMLElement): Promise<void> {
     });
 
     const title = document.createElement("h1");
+    title.id = "first-run-title";
     title.textContent = "floaty is about to adopt this folder";
     dress(title, {
       margin: "0 0 14px",
@@ -327,16 +332,16 @@ async function firstRunGuard(root: HTMLElement): Promise<void> {
     // everywhere that is not a registered rect (see `syncHitRectsToRust`).
     scheduleHitRectsUpdate();
     // The folder can also be pointed at from the settings window, and the flag can be
-    // set from another page: both arrive here as a settings change.
-    listen("floaty-settings-changed", () => {
+    // set from another page: both arrive through the single `watchSettings()` channel.
+    let firstCallback = true;
+    stop = onSettings(() => {
+      if (firstCallback) {
+        firstCallback = false;
+        return;
+      }
       void recheck();
-    })
-      .then((off) => {
-        stop = off;
-        // the guard may have been answered while this listener was being set up
-        if (answered) off();
-      })
-      .catch(() => undefined);
+    });
+    if (answered) stop();
     void invoke("floaty_log", {
       msg: `[overlay] first run: waiting for an answer about '${report.root || "(no folder set)"}'`,
     }).catch(() => undefined);
@@ -598,7 +603,7 @@ function mountDesktop(root: HTMLElement): void {
     // rejection has to be caught on the promise: a throw alone used to lose the
     // only clue a third-party plugin left behind.
     try {
-      void Promise.resolve(plugin.mount(slot, rec.id, pluginApi(rec.kind)))
+      void Promise.resolve(plugin.mount(slot, rec.id, pluginApi(rec.kind, rec.id)))
         .then((cleanup) => {
           // A plugin written before `api.style` carries its CSS in a <style> element,
           // which the production CSP refuses. Adopt what it appended so an installed
@@ -824,14 +829,16 @@ function mountDesktop(root: HTMLElement): void {
       }
     }
     if (enabledKinds.size > 0) {
-      void invoke<WidgetRecord[]>("floaty_list").then((list) => {
-        for (const rec of list) {
-          if (enabledKinds.has(rec.kind)) {
-            mountWidget(rec);
+      void invoke<WidgetRecord[]>("floaty_list")
+        .then((list) => {
+          for (const rec of list) {
+            if (enabledKinds.has(rec.kind)) {
+              mountWidget(rec);
+            }
           }
-        }
-        scheduleHitRectsUpdate();
-      });
+          scheduleHitRectsUpdate();
+        })
+        .catch(() => undefined);
     }
   }).catch(() => undefined);
 

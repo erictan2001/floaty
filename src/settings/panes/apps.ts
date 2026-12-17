@@ -57,6 +57,7 @@ function appCard(app: DiscoveredApp): HTMLElement {
   name.title = app.path;
 
   const floatBtn = el("button", "pill small", "float it");
+  floatBtn.type = "button";
   floatBtn.addEventListener("click", async () => {
     if (floatBtn.disabled) return;
     floatBtn.disabled = true;
@@ -91,6 +92,7 @@ function draw(): void {
 
   const search = el("input", "search");
   search.placeholder = "search apps…";
+  search.setAttribute("aria-label", "Search apps");
   search.value = filter;
   search.addEventListener("input", () => {
     filter = search.value;

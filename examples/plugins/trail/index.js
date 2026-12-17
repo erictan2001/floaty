@@ -471,7 +471,11 @@ export default {
         pick.className = "tr-pick";
         pick.setAttribute("role", "button");
         pick.tabIndex = 0;
-        if (entry && entry.thumb) {
+        const safeThumb =
+          entry &&
+          typeof entry.thumb === "string" &&
+          entry.thumb.startsWith("data:image/png;base64,");
+        if (safeThumb) {
           const shot = document.createElement("img");
           shot.className = "tr-thumb";
           shot.src = entry.thumb;
@@ -790,9 +794,14 @@ export default {
       const dpr = window.devicePixelRatio || 1;
       canvas.width = Math.round(area.w * dpr);
       canvas.height = Math.round(area.h * dpr);
-      canvas.style.cssText =
-        `position:fixed;left:0;top:0;width:${area.w}px;height:${area.h}px;` +
-        `z-index:2147483000;cursor:crosshair;touch-action:none`;
+      canvas.style.setProperty("position", "fixed");
+      canvas.style.setProperty("left", "0");
+      canvas.style.setProperty("top", "0");
+      canvas.style.setProperty("width", `${area.w}px`);
+      canvas.style.setProperty("height", `${area.h}px`);
+      canvas.style.setProperty("z-index", "2147483000");
+      canvas.style.setProperty("cursor", "crosshair");
+      canvas.style.setProperty("touch-action", "none");
       const ctx = canvas.getContext("2d");
       ctx.scale(dpr, dpr);
 
@@ -1129,7 +1138,6 @@ export default {
 
         const placed = [];
         const taken = [];
-        let cursor = 0;
         /** Where an icon stands when its centre sits at `at` along the path. */
         const rectOn = (path, cum, at, entry) => {
           const p = pointAt(path, cum, at);
@@ -1433,6 +1441,10 @@ export default {
       // standing on them the day it was saved.
       if (silent) void arrange({ closeAfter: true });
     }
+
+    return () => {
+      closePage();
+    };
   },
 
   describe(rec) {

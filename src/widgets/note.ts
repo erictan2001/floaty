@@ -22,6 +22,7 @@ export function mountNote(root: HTMLElement, id: string): () => void {
   const area = document.createElement("textarea");
   area.className = "note-area";
   area.placeholder = "let it float...";
+  area.setAttribute("aria-label", "Sticky note");
   wrap.append(area);
   root.append(wrap);
 

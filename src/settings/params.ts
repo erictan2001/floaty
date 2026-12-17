@@ -63,8 +63,12 @@ export function choiceParam(key: string): ChoiceParam | undefined {
   return CHOICE_PARAMS.find((p) => p.key === key);
 }
 
-function label(text: string): HTMLSpanElement {
-  return el("span", "slider-label", text);
+let paramRowSeq = 0;
+
+function label(text: string, htmlFor?: string): HTMLLabelElement {
+  const node = el("label", "slider-label", text);
+  if (htmlFor) node.htmlFor = htmlFor;
+  return node;
 }
 
 /**
@@ -86,7 +90,9 @@ export function numberRow(key: string, def = numberParam(key)): HTMLElement | un
   if (!def) return undefined;
   const value = snapToStep(settings()[def.key], def);
   const row = el("div", "slider-row");
+  const id = `param-${def.key}-${++paramRowSeq}`;
   const input = el("input", "");
+  input.id = id;
   input.type = "range";
   input.min = String(def.min);
   input.max = String(def.max);
@@ -98,7 +104,7 @@ export function numberRow(key: string, def = numberParam(key)): HTMLElement | un
     shown.textContent = def.unit ? `${next}${def.unit}` : String(next);
     void updateSettings({ [def.key]: next } as Partial<FloatSettings>);
   });
-  row.append(label(def.label), input, shown);
+  row.append(label(def.label, id), input, shown);
   return row;
 }
 
@@ -106,7 +112,9 @@ export function numberRow(key: string, def = numberParam(key)): HTMLElement | un
 export function choiceRow(key: string, def = choiceParam(key)): HTMLElement | undefined {
   if (!def) return undefined;
   const row = el("div", "slider-row");
+  const id = `param-${def.key}-${++paramRowSeq}`;
   const select = el("select", "select");
+  select.id = id;
   for (const option of def.options) {
     const opt = document.createElement("option");
     opt.value = option;
@@ -118,7 +126,7 @@ export function choiceRow(key: string, def = choiceParam(key)): HTMLElement | un
     "change",
     () => void updateSettings({ [def.key]: select.value }, { now: true }),
   );
-  row.append(label(def.label), select);
+  row.append(label(def.label, id), select);
   return row;
 }
 
