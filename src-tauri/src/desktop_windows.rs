@@ -61,19 +61,39 @@ pub(crate) fn overlay_label(base: &str, index: usize) -> String {
 /// Every screen, as floaty models it: physical px (where a window goes) and logical px
 /// (where a record lives), with the scale that relates them.
 pub(crate) fn screens(app: &AppHandle) -> Vec<screens::Screen> {
-    let primary = app
-        .primary_monitor()
-        .ok()
-        .flatten()
-        .and_then(|m| m.name().map(|n| n.to_string()));
-    app.available_monitors()
+    let primary = app.primary_monitor().ok().flatten().map(|m| {
+        (
+            m.name().map(|n| n.to_string()).unwrap_or_default(),
+            m.position().x,
+            m.position().y,
+            m.size().width,
+            m.size().height,
+        )
+    });
+    let mut out: Vec<screens::Screen> = app
+        .available_monitors()
         .unwrap_or_default()
         .iter()
         .map(|m| {
             let name = m.name().map(|n| n.to_string()).unwrap_or_default();
-            let scale = m.scale_factor();
+            let raw_scale = m.scale_factor();
+            let scale = if raw_scale.is_finite() && raw_scale > 0.0 {
+                raw_scale
+            } else {
+                1.0
+            };
+            let is_primary = primary.as_ref().is_some_and(|p| {
+                if !p.0.is_empty() && !name.is_empty() {
+                    p.0 == name
+                } else {
+                    p.1 == m.position().x
+                        && p.2 == m.position().y
+                        && p.3 == m.size().width
+                        && p.4 == m.size().height
+                }
+            });
             screens::Screen {
-                primary: Some(name.clone()) == primary,
+                primary: is_primary,
                 key: name.clone(),
                 name,
                 physical: screens::Rect::new(
@@ -91,7 +111,11 @@ pub(crate) fn screens(app: &AppHandle) -> Vec<screens::Screen> {
                 scale,
             }
         })
-        .collect()
+        .collect();
+    if !out.is_empty() && !out.iter().any(|s| s.primary) {
+        out[0].primary = true;
+    }
+    out
 }
 
 /// A page's place in the arrangement: the screen its window covers, and the desktop
@@ -224,6 +248,7 @@ pub(crate) fn log_mixed_scale(app: &AppHandle, list: &[screens::Screen]) {
 /// the widgets outside them looking stuck.
 pub(crate) fn fit_overlay_to_monitor(app: &AppHandle) {
     let list = screens(app);
+    let mut has_extra = false;
     for (label, _) in app.webview_windows() {
         let Some(index) = overlay_index(&label) else {
             continue;
@@ -234,8 +259,11 @@ pub(crate) fn fit_overlay_to_monitor(app: &AppHandle) {
                     place_on_screen(app, &win, screen);
                 }
             }
-            None => close_extra_overlays(app),
+            None => has_extra = true,
         }
+    }
+    if has_extra {
+        close_extra_overlays(app);
     }
 }
 
@@ -325,12 +353,14 @@ pub(crate) fn place_on_screen(
     screen: &screens::Screen,
 ) {
     use tauri::{PhysicalPosition, PhysicalSize};
-    if let Ok(size) = win.inner_size() {
+    if let (Ok(size), Ok(pos)) = (win.inner_size(), win.outer_position()) {
         let scale = win.scale_factor().unwrap_or(1.0);
+        let same_pos = (pos.x as f64 - screen.physical.x).abs() < 2.0
+            && (pos.y as f64 - screen.physical.y).abs() < 2.0;
         let same_size = (size.width as f64 - screen.physical.w).abs() < 2.0
             && (size.height as f64 - screen.physical.h).abs() < 2.0;
         let same_scale = (scale - screen.scale).abs() < 0.01;
-        if same_size && same_scale {
+        if same_pos && same_size && same_scale {
             return;
         }
     }

@@ -19,13 +19,14 @@ use tauri::{AppHandle, Emitter, Manager};
 // ---------- plugins ----------
 
 pub(crate) fn set_plugin_enabled(app: &AppHandle, id: &str, enabled: bool) {
-    let mut s = load_settings(app);
-    if enabled {
-        s.disabled.retain(|d| d != id);
-    } else if !s.disabled.iter().any(|d| d == id) {
-        s.disabled.push(id.to_string());
-    }
-    write_settings(app, &s);
+    let (updated, _) = modify_settings(app, |s| {
+        if enabled {
+            s.disabled.retain(|d| d != id);
+        } else if !s.disabled.iter().any(|d| d == id) {
+            s.disabled.push(id.to_string());
+        }
+    });
+    app.emit("floaty-settings-changed", &updated).ok();
     app.emit("floaty-plugins-changed", &plugin_listing(app))
         .ok();
 }
@@ -106,8 +107,12 @@ impl PluginTrustGrant {
         let mut changes = Vec::new();
         let old_author = self.author.trim();
         let new_author = plugin.author.trim();
-        if !old_author.is_empty() && new_author != old_author {
-            let from = sanitize_dialog_field(old_author, 80);
+        if new_author != old_author {
+            let from = if old_author.is_empty() {
+                "(none)".to_string()
+            } else {
+                sanitize_dialog_field(old_author, 80)
+            };
             let to = if new_author.is_empty() {
                 "(none)".to_string()
             } else {
@@ -264,17 +269,13 @@ fn reconcile_plugin_trust(
 /// Migrate pre-approval plugins (one-shot) and upgrade unchanged legacy SHA-256 hash
 /// approvals to capability grants so updates never force re-approval.
 pub(crate) fn migrate_plugin_trust(app: &AppHandle, installed: &[plugins::InstalledPlugin]) {
-    let mut settings = load_settings(app);
-    let desktop_kinds = if !settings.plugin_trust_migrated {
-        store::with(app, |s| s.iter().map(|rec| rec.kind.clone()).collect())
-    } else {
-        std::collections::HashSet::new()
-    };
+    let desktop_kinds: std::collections::HashSet<String> =
+        store::with(app, |s| s.iter().map(|rec| rec.kind.clone()).collect());
     let dir = plugins_dir(app);
-    let (changed, notes) = reconcile_plugin_trust(&mut settings, &dir, installed, &desktop_kinds);
-    if changed {
-        write_settings(app, &settings);
-    }
+    let (_, notes) = modify_settings(app, |settings| {
+        let (_changed, notes) = reconcile_plugin_trust(settings, &dir, installed, &desktop_kinds);
+        notes
+    });
     for note in notes {
         log_line(app, &note);
     }
@@ -286,8 +287,7 @@ pub(crate) fn plugin_approved(settings: &FloatSettings, dir: &std::path::Path, i
 }
 
 fn set_approval(app: &AppHandle, id: &str, grant: Option<PluginTrustGrant>) -> Result<(), String> {
-    let mut settings = load_settings(app);
-    match grant {
+    modify_settings(app, |settings| match grant {
         Some(grant) => {
             settings
                 .plugin_trust
@@ -296,8 +296,7 @@ fn set_approval(app: &AppHandle, id: &str, grant: Option<PluginTrustGrant>) -> R
         None => {
             settings.plugin_trust.remove(id);
         }
-    }
-    write_settings(app, &settings);
+    });
     Ok(())
 }
 
@@ -316,8 +315,10 @@ fn set_approval(app: &AppHandle, id: &str, grant: Option<PluginTrustGrant>) -> R
 pub(crate) async fn floaty_plugin_trust(
     id: String,
     trusted: bool,
+    window: tauri::WebviewWindow,
     app: AppHandle,
 ) -> Result<(), String> {
+    require_settings_window(&window)?;
     if !plugins::is_plugin_folder_name(&id) {
         return Err(format!("'{id}' is not a plugin id"));
     }
@@ -386,7 +387,11 @@ pub(crate) fn plugins_dir(app: &AppHandle) -> std::path::PathBuf {
 
 /// Show that folder in File Explorer.
 #[tauri::command]
-pub(crate) fn floaty_open_plugins_dir(app: AppHandle) -> Result<(), String> {
+pub(crate) fn floaty_open_plugins_dir(
+    window: tauri::WebviewWindow,
+    app: AppHandle,
+) -> Result<(), String> {
+    require_settings_window(&window)?;
     let dir = plugins_dir(&app);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     shell_ops::reveal(&dir.to_string_lossy())
@@ -404,11 +409,7 @@ pub(crate) fn reload_plugin_windows(app: &AppHandle) {
         s.iter().map(|r| (r.id.clone(), r.kind.clone())).collect()
     });
     for (label, w) in app.webview_windows() {
-        if label == "settings"
-            || label == "top-overlay"
-            || label == "desktop-overlay"
-            || label.starts_with("desktop-overlay-")
-        {
+        if label == "settings" || is_top_overlay_label(&label) || is_desktop_overlay_label(&label) {
             let _ = w.eval("location.reload()");
         } else if let Some(wid) = label.strip_prefix("widget-") {
             let keep = widget_kinds
@@ -606,8 +607,10 @@ fn install_text_with_changes(
 #[tauri::command]
 pub(crate) async fn floaty_install_plugin(
     path: String,
+    window: tauri::WebviewWindow,
     app: AppHandle,
 ) -> Result<plugin_install::PluginInstall, String> {
+    require_settings_window(&window)?;
     let archive = std::path::PathBuf::from(&path);
     let dir = plugins_dir(&app);
     // Stage and validate once, show that exact staged plugin in the dialog, and commit
@@ -710,8 +713,10 @@ pub(crate) async fn floaty_install_plugin(
 #[tauri::command]
 pub(crate) async fn floaty_uninstall_plugin(
     id: String,
+    window: tauri::WebviewWindow,
     app: AppHandle,
 ) -> Result<plugin_install::PluginUninstall, String> {
+    require_settings_window(&window)?;
     // Floaty's own widgets come first: "you cannot remove this one" is a more
     // fundamental answer than "it has floaties on the desktop", and letting the
     // widget guard answer first hid it (measured: removing `note` complained about
@@ -771,14 +776,14 @@ pub(crate) async fn floaty_uninstall_plugin(
     }
     plugin_source::invalidate(&id);
     plugin_local::close_for_plugin(&id);
-    {
-        let mut settings = load_settings(&app);
+    let (updated, changed) = modify_settings(&app, |settings| {
         let removed_trust = settings.plugin_trust.remove(&id).is_some();
         let old_len = settings.disabled.len();
         settings.disabled.retain(|d| d != &id);
-        if removed_trust || settings.disabled.len() != old_len {
-            write_settings(&app, &settings);
-        }
+        removed_trust || settings.disabled.len() != old_len
+    });
+    if changed {
+        app.emit("floaty-settings-changed", &updated).ok();
     }
 
     // Its kind is no longer in the manifest, so the records that used it are gone

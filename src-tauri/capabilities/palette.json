@@ -3,5 +3,5 @@
   "identifier": "palette",
   "description": "Capabilities for the Floaty launcher palette window",
   "windows": ["palette"],
-  "permissions": ["core:default", "core:window:allow-hide", "core:window:allow-show"]
+  "permissions": ["core:default"]
 }

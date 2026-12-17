@@ -19,6 +19,7 @@
 //! only holds while the files it names are where it left them.
 
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 
 /// One record to put back (`Some`), or one that should not exist (`None`).
@@ -126,9 +127,16 @@ impl DiskOp {
 /// One undoable action.
 #[derive(Debug, Clone)]
 pub struct Step {
+    pub id: u64,
     pub label: String,
     pub restore: Vec<Restore>,
     pub disk: Vec<DiskOp>,
+}
+
+static NEXT_STEP_ID: AtomicU64 = AtomicU64::new(1);
+
+fn alloc_step_id() -> u64 {
+    NEXT_STEP_ID.fetch_add(1, Ordering::Relaxed)
 }
 
 /// How far back a session can reach. Small on purpose: these are the last few
@@ -221,15 +229,24 @@ pub fn abandon_gesture() {
 }
 
 pub fn push(label: &str, restore: Vec<Restore>) -> usize {
+    push_token(label, restore).1
+}
+
+/// Push a new undoable step and return `(step_id, stack_depth)` so callers can attach
+/// disk ops and created widget IDs to their own exact step even under concurrency.
+pub fn push_token(label: &str, restore: Vec<Restore>) -> (u64, usize) {
     // A new action makes the future that was undone unreachable: the state redo would go
     // forward to is built on records that have since changed. Standard undo behaviour, and
     // the only safe one — a redo that replayed an old step would write stale records.
     clear_redo();
-    push_from_redo(Step {
+    let id = alloc_step_id();
+    let depth = push_from_redo(Step {
+        id,
         label: label.to_string(),
         restore,
         disk: Vec::new(),
-    })
+    });
+    (id, depth)
 }
 
 /// Put a step on the undo stack without touching the redo stack — how a redo hands back the
@@ -253,6 +270,7 @@ pub fn push_from_redo(step: Step) -> usize {
 /// so only the direction of application differs.
 pub fn inverse_of(step: &Step, live: &dyn Fn(&str) -> Option<serde_json::Value>) -> Step {
     Step {
+        id: alloc_step_id(),
         label: step.label.clone(),
         restore: step
             .restore
@@ -301,14 +319,35 @@ fn lock_redo() -> std::sync::MutexGuard<'static, Vec<Step>> {
     REDO.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Note a file move on the newest step (the one this command just pushed).
+/// Note a file move on a specific step by token (safe under concurrent commands).
+pub fn add_disk_for(step_id: u64, op: DiskOp) {
+    let mut stack = lock();
+    if let Some(step) = stack.iter_mut().rev().find(|s| s.id == step_id) {
+        step.disk.push(op);
+    }
+}
+
+/// Note that an id did not exist before the action on a specific step by token.
+pub fn add_created_for(step_id: u64, id: &str) {
+    let mut stack = lock();
+    if let Some(step) = stack.iter_mut().rev().find(|s| s.id == step_id) {
+        step.restore.push(Restore {
+            id: id.to_string(),
+            record: None,
+        });
+    }
+}
+
+/// Note a file move on the newest step (test helper).
+#[cfg(test)]
 pub fn add_disk(op: DiskOp) {
     if let Some(step) = lock().last_mut() {
         step.disk.push(op);
     }
 }
 
-/// Note that an id did not exist before the action, so undoing it removes the id.
+/// Note that an id did not exist before the action (test helper).
+#[cfg(test)]
 pub fn add_created(id: &str) {
     if let Some(step) = lock().last_mut() {
         step.restore.push(Restore {
@@ -437,6 +476,7 @@ mod tests {
     #[test]
     fn the_inverse_of_a_step_is_the_state_the_undo_overwrites() {
         let step = Step {
+            id: alloc_step_id(),
             label: "move".into(),
             restore: vec![restore("file-1")],
             disk: vec![DiskOp::moved("C:\\d\\f.txt", "C:\\d\\dir\\f.txt")],
@@ -506,6 +546,7 @@ mod tests {
         clear();
         for i in 0..(MAX_STEPS + 4) {
             push_redo(Step {
+                id: alloc_step_id(),
                 label: format!("step-{i}"),
                 restore: Vec::new(),
                 disk: Vec::new(),
@@ -591,5 +632,26 @@ mod tests {
         assert_eq!(parsed.len(), 2);
         assert!(parsed[0].record.is_some());
         assert!(parsed[1].record.is_none());
+    }
+
+    #[test]
+    fn token_scoped_disk_and_created_ops_attach_to_their_own_step() {
+        let _turn = lock();
+        clear();
+        let (first_token, _) = push_token("merge", vec![restore("app-1")]);
+        let (_second_token, _) = push_token("move", vec![restore("note-1")]);
+        add_disk_for(first_token, DiskOp::moved("a.txt", "dir\\a.txt"));
+        add_created_for(first_token, "folder-9");
+
+        let top = pop().unwrap();
+        assert_eq!(top.label, "move");
+        assert!(top.disk.is_empty(), "unrelated top step must stay clean");
+        assert_eq!(top.restore.len(), 1);
+
+        let first = pop().unwrap();
+        assert_eq!(first.label, "merge");
+        assert_eq!(first.disk.len(), 1);
+        assert_eq!(first.restore.len(), 2);
+        assert_eq!(first.restore[1].id, "folder-9");
     }
 }

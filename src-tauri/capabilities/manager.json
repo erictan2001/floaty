@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "manager",
+  "description": "Capabilities for the hidden Floaty manager window",
+  "windows": ["manager"],
+  "permissions": ["core:default"]
+}

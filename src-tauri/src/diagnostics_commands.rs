@@ -122,11 +122,7 @@ pub(crate) async fn floaty_diagnostics(app: AppHandle) -> diagnostics::Report {
         .collect();
     windows.sort_by(|a, b| a.label.cmp(&b.label));
 
-    let display = match DISPLAY_STATE.load(std::sync::atomic::Ordering::SeqCst) {
-        1 => "on",
-        0 => "off",
-        _ => "unknown",
-    };
+    let display = display_state_label(DISPLAY_STATE.load(std::sync::atomic::Ordering::SeqCst));
 
     diagnostics::Report {
         version: app.package_info().version.to_string(),
@@ -184,7 +180,11 @@ pub(crate) fn floaty_notify(title: String, body: String, app: AppHandle) -> Resu
 
 /// Open the folder the log lives in, which is what a bug report asks for next.
 #[tauri::command]
-pub(crate) fn floaty_open_log_folder(app: AppHandle) -> Result<(), String> {
+pub(crate) fn floaty_open_log_folder(
+    window: tauri::WebviewWindow,
+    app: AppHandle,
+) -> Result<(), String> {
+    require_settings_window(&window)?;
     let dir = app_data_dir(&app);
     launch_target(&app, &dir.to_string_lossy())
 }

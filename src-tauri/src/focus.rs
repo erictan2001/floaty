@@ -367,34 +367,52 @@ pub(crate) fn restore_stale_backup(app: &AppHandle) {
 }
 
 fn capture_calm(app: &AppHandle) -> Option<MotionBackup> {
-    let live = load_settings(app);
-    let (calm, backup) = calm_motion(&live);
-    if calm.animation_mode == live.animation_mode && calm.animated_ratio == live.animated_ratio {
-        // Already calm: Focus Flow owns nothing new, but the values it saw are
-        // still the ones to hand back (which is a no-op if unchanged).
-        return Some(backup);
+    let (calm, (backup, changed)) = modify_settings(app, |live| {
+        let (calm, backup) = calm_motion(live);
+        let changed = calm.animation_mode != live.animation_mode
+            || calm.animated_ratio != live.animated_ratio;
+        if changed {
+            save_motion_backup_file(app, &backup);
+            *live = calm;
+        }
+        (backup, changed)
+    });
+    if changed {
+        app.emit("floaty-settings-changed", &calm).ok();
     }
-    save_motion_backup_file(app, &backup);
-    write_settings(app, &calm);
-    app.emit("floaty-settings-changed", &calm).ok();
     Some(backup)
 }
 
 fn hand_back_motion(app: &AppHandle, backup: &MotionBackup) {
-    let live = load_settings(app);
-    if let Some((mode, ratio)) = restored_motion(backup, &live) {
-        let mut s = live;
-        s.animation_mode = mode;
-        s.animated_ratio = ratio;
-        write_settings(app, &s);
-        app.emit("floaty-settings-changed", &s).ok();
+    let (updated, changed) = modify_settings(app, |live| {
+        if let Some((mode, ratio)) = restored_motion(backup, live) {
+            live.animation_mode = mode;
+            live.animated_ratio = ratio;
+            true
+        } else {
+            false
+        }
+    });
+    if changed {
+        app.emit("floaty-settings-changed", &updated).ok();
     }
     clear_motion_backup_file(app);
 }
 
+/// Serializes focus lifecycle transitions (start / pause / stop / timer advance) so
+/// settings calm/restore never interleaves with a concurrent stop or phase switch.
+static FOCUS_TRANSITION_LOCK: Mutex<()> = Mutex::new(());
+
 // ---------- session transitions ----------
 
 fn refresh(app: &AppHandle, owner_generation: Option<u64>) -> Option<FocusView> {
+    let _op = FOCUS_TRANSITION_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    refresh_locked(app, owner_generation)
+}
+
+fn refresh_locked(app: &AppHandle, owner_generation: Option<u64>) -> Option<FocusView> {
     let state = app.try_state::<FocusState>()?;
     let view;
     let mut need_calm = false;
@@ -481,6 +499,9 @@ pub(crate) fn start_session(
     break_secs: u64,
 ) -> Result<FocusView, String> {
     validate_durations(focus_secs, break_secs)?;
+    let _op = FOCUS_TRANSITION_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     {
         let state = app.state::<FocusState>();
         let inner = state.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -495,38 +516,27 @@ pub(crate) fn start_session(
         floaty_scene_apply(id, app.clone())?;
     }
 
-    // Capture calm motion outside the session lock, then record backup atomically with start.
+    // Capture calm motion while holding FOCUS_TRANSITION_LOCK so stop/refresh cannot interleave.
     let backup = capture_calm(app);
     let generation;
-    let started_ok = {
+    let view = {
         let state = app.state::<FocusState>();
         let mut inner = state.0.lock().unwrap_or_else(|e| e.into_inner());
-        if inner.phase != Phase::Idle {
-            generation = 0;
-            false
-        } else {
-            inner.generation = inner.generation.wrapping_add(1);
-            generation = inner.generation;
-            inner.phase = Phase::Focus;
-            inner.running = true;
-            inner.focus_secs = focus_secs;
-            inner.break_secs = break_secs;
-            inner.rounds = 0;
-            inner.remaining_ms = focus_secs.saturating_mul(1000);
-            inner.deadline_ms = Some(now_ms().saturating_add(inner.remaining_ms));
-            inner.motion = backup.clone();
-            true
-        }
+        inner.generation = inner.generation.wrapping_add(1);
+        generation = inner.generation;
+        inner.phase = Phase::Focus;
+        inner.running = true;
+        inner.focus_secs = focus_secs;
+        inner.break_secs = break_secs;
+        inner.rounds = 0;
+        inner.remaining_ms = focus_secs.saturating_mul(1000);
+        let now = now_ms();
+        inner.deadline_ms = Some(now.saturating_add(inner.remaining_ms));
+        inner.motion = backup;
+        inner.view(now)
     };
-    if !started_ok {
-        if let Some(b) = backup {
-            hand_back_motion(app, &b);
-        }
-        return Err("a focus session is already running".to_string());
-    }
 
     spawn_worker(app.clone(), generation);
-    let view = current_view(app);
     app.emit("floaty-focus-changed", &view).ok();
     Ok(view)
 }
@@ -544,6 +554,9 @@ fn current_view(app: &AppHandle) -> FocusView {
 
 /// Pause a running session, or resume a paused one. Errors when idle.
 pub(crate) fn pause_or_resume(app: &AppHandle) -> Result<FocusView, String> {
+    let _op = FOCUS_TRANSITION_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     {
         let state = app.state::<FocusState>();
         let inner = state.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -552,7 +565,7 @@ pub(crate) fn pause_or_resume(app: &AppHandle) -> Result<FocusView, String> {
         }
     }
     // Fold in any deadline that passed before pausing.
-    let _ = refresh(app, None);
+    let _ = refresh_locked(app, None);
 
     let view;
     let now = now_ms();
@@ -574,6 +587,9 @@ pub(crate) fn pause_or_resume(app: &AppHandle) -> Result<FocusView, String> {
 
 /// End the session (idle is a no-op) and hand back the motion values it owns.
 pub(crate) fn stop_session(app: &AppHandle) -> FocusView {
+    let _op = FOCUS_TRANSITION_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let view;
     let backup = {
         let state = app.state::<FocusState>();

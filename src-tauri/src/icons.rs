@@ -117,7 +117,10 @@ pub fn store_bytes(bytes: &[u8]) -> Option<String> {
     let path = dir.join(&name);
     if !path.exists() {
         let tmp = dir.join(format!("{name}.tmp"));
-        std::fs::write(&tmp, bytes).ok()?;
+        if std::fs::write(&tmp, bytes).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            return None;
+        }
         if std::fs::rename(&tmp, &path).is_err() {
             let _ = std::fs::remove_file(&tmp);
             return None;
@@ -148,7 +151,23 @@ pub fn is_stored_url(icon: &str) -> bool {
     icon.starts_with("http://asset.localhost/") || icon.starts_with("https://asset.localhost/")
 }
 
+/// Verify `path` resolves strictly inside the configured `icons::dir()`.
+fn stored_icon_path(icon: &str) -> Option<PathBuf> {
+    if !is_stored_url(icon) {
+        return None;
+    }
+    let icons_root = dir()?;
+    let candidate = path_from_url(icon)?;
+    let canon_root = std::fs::canonicalize(&icons_root).ok()?;
+    let canon_file = std::fs::canonicalize(&candidate).ok()?;
+    if canon_file == canon_root || !canon_file.starts_with(&canon_root) || !canon_file.is_file() {
+        return None;
+    }
+    Some(canon_file)
+}
+
 /// An icon's PNG bytes, whichever form it is stored in.
+#[cfg(test)]
 pub fn read(icon: &str) -> Option<Vec<u8>> {
     if icon.is_empty() || icon == "none" {
         return None;
@@ -161,13 +180,8 @@ pub fn read(icon: &str) -> Option<Vec<u8>> {
             Some(body.as_bytes().to_vec())
         };
     }
-    if is_stored_url(icon) {
-        return std::fs::read(path_from_url(icon)?).ok();
-    }
-    // A bare absolute path, which is what a folder item could carry before
-    // icons were ever stored.
-    if Path::new(icon).is_absolute() {
-        return std::fs::read(icon).ok();
+    if let Some(path) = stored_icon_path(icon) {
+        return std::fs::read(path).ok();
     }
     None
 }
@@ -175,6 +189,7 @@ pub fn read(icon: &str) -> Option<Vec<u8>> {
 /// Pixel size, read out of the PNG header (IHDR). `None` when there is no
 /// readable icon — the one thing that justifies re-running the resolver.
 pub fn pixel_size(icon: &str) -> Option<(u32, u32)> {
+    use std::io::Read as _;
     // Only the header is asked for: a legacy inlined icon is ~18KB of base64,
     // and decoding all of it to find out how big the picture is was half of
     // what made the size checks expensive enough to be worth avoiding.
@@ -185,8 +200,11 @@ pub fn pixel_size(icon: &str) -> Option<(u32, u32)> {
         }
         base64_decode_prefix(body, 24)?
     } else {
-        let bytes = read(icon)?;
-        bytes[..bytes.len().min(24)].to_vec()
+        let path = stored_icon_path(icon)?;
+        let mut file = std::fs::File::open(path).ok()?;
+        let mut buf = [0u8; 24];
+        file.read_exact(&mut buf).ok()?;
+        buf.to_vec()
     };
     if head.len() < 24 || &head[..8] != b"\x89PNG\r\n\x1a\n" {
         return None;
@@ -203,12 +221,9 @@ pub fn is_missing(icon: &str) -> bool {
     if icon.is_empty() || icon == "none" {
         return true;
     }
-    // A url whose file is gone *is* missing: that is the whole point of asking
-    // the file rather than trusting the string.
-    if is_stored_url(icon) {
-        return read(icon).is_none();
-    }
-    if icon.starts_with("data:") {
+    // A url whose file is gone or truncated *is* missing: validate the PNG header
+    // rather than trusting the string or a zero-byte file.
+    if is_stored_url(icon) || icon.starts_with("data:") {
         return pixel_size(icon).is_none();
     }
     // Anything else is not a form this build writes; call it absent so it gets
@@ -315,6 +330,7 @@ pub fn collect_referenced(data: &serde_json::Value, out: &mut HashSet<PathBuf>) 
 /// damaged file, a first run) references nothing, and sweeping then would throw
 /// away every icon on the desktop. Only sweep a store that loaded.
 pub fn sweep(referenced: &HashSet<PathBuf>) -> (usize, u64) {
+    let _one = WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let Some(dir) = dir() else {
         return (0, 0);
     };
@@ -413,7 +429,11 @@ pub fn base64_decode(text: &str) -> Option<Vec<u8>> {
 /// without decoding a 250KB icon to ask how big it is.
 pub fn base64_decode_prefix(text: &str, max_bytes: usize) -> Option<Vec<u8>> {
     let take = (max_bytes.div_ceil(3) * 4).max(4);
-    let head: String = text.chars().take(take).collect();
+    let head: String = text
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .take(take)
+        .collect();
     let mut bytes = base64_decode(&head)?;
     bytes.truncate(max_bytes);
     Some(bytes)
@@ -658,5 +678,42 @@ mod tests {
         // and the fallback never invents bytes it could not decode
         assert_eq!(store_b64("not base64!!"), None);
         assert!(store_b64_or_inline("not base64!!").starts_with("data:"));
+    }
+
+    #[test]
+    fn icons_read_refuses_files_outside_icons_dir_and_detects_corrupt_pngs() {
+        let (dir, _guard) = use_dir("containment");
+        let outside_dir = tempfile::tempdir().unwrap();
+        let outside_file = outside_dir.path().join("secret.png");
+        std::fs::write(&outside_file, png_bytes(128, 128)).unwrap();
+
+        let outside_url = asset_url(&outside_file).unwrap();
+        assert!(
+            read(&outside_url).is_none(),
+            "must not read asset URL outside icons dir"
+        );
+        assert!(
+            read(&outside_file.to_string_lossy()).is_none(),
+            "must not read bare absolute path outside icons dir"
+        );
+
+        let broken = dir.join("broken.png");
+        std::fs::write(&broken, b"").unwrap();
+        let broken_url = asset_url(&broken).unwrap();
+        assert!(
+            is_missing(&broken_url),
+            "0-byte stored file must be treated as missing"
+        );
+
+        // Line-wrapped base64 must still decode a full 24-byte PNG header prefix.
+        let encoded = base64_encode(&png_bytes(128, 128));
+        let wrapped = encoded
+            .as_bytes()
+            .chunks(8)
+            .map(|c| std::str::from_utf8(c).unwrap())
+            .collect::<Vec<_>>()
+            .join("\r\n");
+        let data = format!("data:image/png;base64,{wrapped}");
+        assert_eq!(pixel_size(&data), Some((128, 128)));
     }
 }

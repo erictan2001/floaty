@@ -103,10 +103,13 @@ impl StoreData {
     }
 
     /// Take a record out, and tombstone its id so a late save cannot bring it back.
+    /// Removing an absent id is a no-op and does not dirty the store or grow `dead`.
     pub(crate) fn remove(&mut self, id: &str) -> Option<WidgetRecord> {
         let out = self.widgets.remove(id);
-        self.dead.insert(id.to_string());
-        self.touched = true;
+        if out.is_some() {
+            self.dead.insert(id.to_string());
+            self.touched = true;
+        }
         out
     }
 
@@ -301,6 +304,24 @@ pub(crate) static STORE_DIRTY: std::sync::atomic::AtomicBool =
 pub(crate) static STORE_READ_ONLY: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// Serialises full store flushes (`STORE_DIRTY` clear + snapshot + atomic write)
+/// so the background writer and exit/restart flush cannot race and write an older
+/// snapshot over a newer one.
+static STORE_FLUSH_LOCK: Mutex<()> = Mutex::new(());
+
+/// Flush the store immediately if dirty. Returns `true` when clean or written.
+pub(crate) fn flush_if_dirty(app: &AppHandle) -> bool {
+    let _flush = STORE_FLUSH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if !STORE_DIRTY.swap(false, std::sync::atomic::Ordering::SeqCst) {
+        return true;
+    }
+    if !write_store_inner(app) {
+        STORE_DIRTY.store(true, std::sync::atomic::Ordering::SeqCst);
+        return false;
+    }
+    true
+}
+
 /// Mark the store dirty and let the background writer do the work.
 ///
 /// `floaty_save` used to serialise and write the whole store itself — ~3MB of
@@ -323,21 +344,21 @@ pub(crate) fn persist() {
             if wait_or_shutdown(std::time::Duration::from_millis(300)) {
                 break;
             }
-            if !STORE_DIRTY.swap(false, std::sync::atomic::Ordering::SeqCst) {
-                continue;
-            }
             if let Some(app) = shared_app() {
-                if !write_store_now(&app) {
-                    STORE_DIRTY.store(true, std::sync::atomic::Ordering::SeqCst);
-                }
+                flush_if_dirty(&app);
             }
         });
     });
 }
 
-/// Write the store immediately, on this thread. Used by the background writer and
-/// by the exit path, which cannot wait for a timer.
+/// Write the store immediately, on this thread. Serialized with `flush_if_dirty`.
+#[allow(dead_code)]
 pub(crate) fn write_store_now(app: &AppHandle) -> bool {
+    let _flush = STORE_FLUSH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    write_store_inner(app)
+}
+
+fn write_store_inner(app: &AppHandle) -> bool {
     if STORE_READ_ONLY.load(std::sync::atomic::Ordering::SeqCst) {
         log_line(
             app,
@@ -370,7 +391,7 @@ pub(crate) fn write_store_now(app: &AppHandle) -> bool {
         log_line(
             app,
             &format!(
-                "store: wrote {:.1}MB in {}ms (this is the main thread; it used to happen                  once per widget, which is what made the app stop answering)",
+                "store: wrote {:.1}MB in {}ms",
                 bytes as f64 / (1024.0 * 1024.0),
                 ms
             ),
@@ -411,19 +432,25 @@ pub(crate) fn quarantine(path: &std::path::Path) {
 
 pub(crate) fn load_all(app: &AppHandle) -> Vec<WidgetRecord> {
     let path = store_file(app);
-    // A read error is not "the file is missing" and not "the JSON is damaged":
-    // either of those would let the app open an empty store and then write it
-    // over the file it could not read. Keep the file, use a readable backup to
-    // show the desktop, and refuse to write until the next restart.
-    if path.exists() && fs::read_to_string(&path).is_err() {
-        STORE_READ_ONLY.store(true, std::sync::atomic::Ordering::SeqCst);
-        log_line(
-            app,
-            "store: the existing file could not be read; showing the backup read-only",
-        );
-        return read_json_with_backup::<Vec<WidgetRecord>>(&path)
-            .map(|(list, _)| list)
-            .unwrap_or_default();
+    // A real I/O read error (file locked, permission denied) is not "the JSON is
+    // damaged": keep the file, show a readable backup read-only, and refuse writes.
+    // Non-UTF-8 bytes (`InvalidData`), however, indicate a corrupted file that should
+    // recover from `.bak` and quarantine just like invalid JSON.
+    if path.exists() {
+        if let Err(err) = fs::read_to_string(&path) {
+            if err.kind() != std::io::ErrorKind::InvalidData {
+                STORE_READ_ONLY.store(true, std::sync::atomic::Ordering::SeqCst);
+                log_line(
+                    app,
+                    &format!(
+                        "store: the existing file could not be read ({err}); showing the backup read-only"
+                    ),
+                );
+                return read_json_with_backup::<Vec<WidgetRecord>>(&path)
+                    .map(|(list, _)| list)
+                    .unwrap_or_default();
+            }
+        }
     }
     match read_json_with_backup::<Vec<WidgetRecord>>(&path) {
         Some((list, from_backup)) => {
@@ -606,5 +633,13 @@ mod tests {
         assert!(store.save_if_alive(rec("note-2")));
         assert!(store.get("note-2").is_some());
         assert!(store.touched);
+    }
+
+    #[test]
+    fn removing_an_absent_id_does_not_tombstone_or_dirty_store() {
+        let mut store = StoreData::default();
+        assert!(store.remove("ghost-1").is_none());
+        assert!(!store.is_dead("ghost-1"));
+        assert!(!store.touched);
     }
 }

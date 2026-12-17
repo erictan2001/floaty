@@ -336,22 +336,44 @@ impl SceneStore {
             };
         }
 
-        if let Ok(text) = fs::read_to_string(&path) {
-            if let Ok(mut doc) = serde_json::from_str::<SceneDocument>(&text) {
-                let max_id = doc
-                    .scenes
-                    .iter()
-                    .filter_map(|s| s.id.strip_prefix("scene-")?.parse::<u64>().ok())
-                    .max()
-                    .unwrap_or(0);
-                doc.next = doc.next.max(max_id + 1).max(1);
-                let _ = fs::copy(&path, &bak);
-                return Self {
-                    path,
-                    document: doc,
-                    read_only: false,
-                };
+        let live_io_error = match fs::read_to_string(&path) {
+            Ok(text) => {
+                if let Ok(mut doc) = serde_json::from_str::<SceneDocument>(&text) {
+                    let max_id = doc
+                        .scenes
+                        .iter()
+                        .filter_map(|s| s.id.strip_prefix("scene-")?.parse::<u64>().ok())
+                        .max()
+                        .unwrap_or(0);
+                    doc.next = doc.next.max(max_id + 1).max(1);
+                    let _ = fs::copy(&path, &bak);
+                    return Self {
+                        path,
+                        document: doc,
+                        read_only: false,
+                    };
+                }
+                false
             }
+            Err(err) => err.kind() != std::io::ErrorKind::InvalidData,
+        };
+
+        if live_io_error {
+            // The live file could not be read due to a lock or permission error:
+            // never quarantine or overwrite it. Show the backup read-only if available.
+            let doc = if bak.exists() {
+                fs::read_to_string(&bak)
+                    .ok()
+                    .and_then(|text| serde_json::from_str::<SceneDocument>(&text).ok())
+                    .unwrap_or_default()
+            } else {
+                SceneDocument::default()
+            };
+            return Self {
+                path,
+                document: doc,
+                read_only: true,
+            };
         }
 
         if bak.exists() {
@@ -587,37 +609,74 @@ pub(crate) fn floaty_scene_apply(id: String, app: AppHandle) -> Result<SceneAppl
         None
     };
 
-    let live_records: HashMap<String, WidgetRecord> = store::with(&app, |s| {
-        s.iter().map(|r| (r.id.clone(), r.clone())).collect()
-    });
-
-    let plan = plan_scene_apply(&scene, &live_records, screen_union);
-
-    if !plan.changes.is_empty() {
-        let changed_ids: Vec<&str> = plan.changes.iter().map(|r| r.id.as_str()).collect();
-        undo_commands::checkpoint(&app, &format!("scene {}", scene.name), &changed_ids);
-
-        // Batch store mutations under one lock
+    // Plan, snapshot for undo, and apply presentation-only fields atomically under one
+    // store lock so concurrent saves cannot be clobbered and deleted records cannot be
+    // resurrected.
+    let (applied_count, missing_count, before_restore, layer_changed, same_layer) =
         store::with(&app, |s| {
-            for rec in &plan.changes {
-                s.put(rec.clone());
+            let live_records: HashMap<String, WidgetRecord> =
+                s.iter().map(|r| (r.id.clone(), r.clone())).collect();
+            let plan = plan_scene_apply(&scene, &live_records, screen_union);
+            let mut before_restore: Vec<undo::Restore> = Vec::new();
+            let mut layer_changed: Vec<WidgetRecord> = Vec::new();
+            let mut same_layer: Vec<WidgetRecord> = Vec::new();
+
+            for planned in &plan.changes {
+                let Some(prev) = live_records.get(&planned.id) else {
+                    continue;
+                };
+                if let Ok(prev_val) = serde_json::to_value(prev) {
+                    before_restore.push(undo::Restore {
+                        id: planned.id.clone(),
+                        record: Some(prev_val),
+                    });
+                }
+                let was_on_top = wants_on_top(prev);
+                let now_on_top = wants_on_top(planned);
+                if let Some(updated) = s.edit(&planned.id, |rec| {
+                    rec.x = planned.x;
+                    rec.y = planned.y;
+                    if let (Some(dst), Some(src)) =
+                        (rec.data.as_object_mut(), planned.data.as_object())
+                    {
+                        for key in ["w", "h", "on_top", "pinned", "arranged"] {
+                            match src.get(key) {
+                                Some(v) => {
+                                    dst.insert(key.to_string(), v.clone());
+                                }
+                                None => {
+                                    dst.remove(key);
+                                }
+                            }
+                        }
+                    }
+                    rec.clone()
+                }) {
+                    if was_on_top != now_on_top {
+                        layer_changed.push(updated);
+                    } else {
+                        same_layer.push(updated);
+                    }
+                }
             }
+            let applied = layer_changed.len() + same_layer.len();
+            debug_assert_eq!(applied, plan.applied);
+            (
+                applied,
+                plan.missing,
+                before_restore,
+                layer_changed,
+                same_layer,
+            )
         });
-        persist();
 
-        // Separate layer-crossing floaties from same-layer floaties
-        let mut layer_changed = Vec::new();
-        let mut same_layer = Vec::new();
-
-        for rec in &plan.changes {
-            let was_on_top = live_records.get(&rec.id).map(wants_on_top).unwrap_or(false);
-            let now_on_top = wants_on_top(rec);
-            if was_on_top != now_on_top {
-                layer_changed.push(rec);
-            } else {
-                same_layer.push(rec);
-            }
-        }
+    if !before_restore.is_empty() {
+        let label = format!("scene {}", scene.name);
+        let depth = undo::push(&label, before_restore);
+        log_line(
+            &app,
+            &format!("undo: '{label}' can be undone ({depth} on the stack)"),
+        );
 
         // Reconcile top overlay layer once for the batch
         sync_top_overlay(&app);
@@ -643,8 +702,8 @@ pub(crate) fn floaty_scene_apply(id: String, app: AppHandle) -> Result<SceneAppl
     Ok(SceneApplyReport {
         id: scene.id,
         name: scene.name,
-        applied: plan.applied,
-        missing: plan.missing,
+        applied: applied_count,
+        missing: missing_count,
     })
 }
 

@@ -71,7 +71,16 @@ pub fn start(app: &AppHandle, fps: Option<u32>) {
 }
 
 fn spawn_locked(app: &AppHandle, state: &mut CaptureLifecycle) {
-    if state.running || state.clients == 0 {
+    if state.clients == 0 {
+        return;
+    }
+    if state.running {
+        // A stop was requested while a client re-subscribed before the worker exited:
+        // cancel the pending stop so the running thread stays alive (and if it already
+        // broke out of its loop, its exit block below will see `clients > 0` and respawn).
+        if let Some(flag) = &state.stop {
+            flag.store(false, Ordering::SeqCst);
+        }
         return;
     }
     if let Some(prev) = state.thread.take() {
@@ -82,12 +91,30 @@ fn spawn_locked(app: &AppHandle, state: &mut CaptureLifecycle) {
     state.running = true;
     let app = app.clone();
     state.thread = Some(std::thread::spawn(move || {
-        if let Err(e) = capture_loop(&app, &stop_flag) {
-            crate::log_line(&app, &format!("[audio] capture stopped: {e}"));
-        }
+        let stop_requested = || stop_flag.load(Ordering::SeqCst);
+        let exited_normally = match capture_loop(&app, &stop_flag) {
+            Ok(()) => true,
+            Err(e) => {
+                crate::log_line(&app, &format!("[audio] capture stopped: {e}"));
+                false
+            }
+        };
         let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
         s.running = false;
         s.stop = None;
+        if exited_normally
+            && s.clients > 0
+            && !stop_requested()
+            && !crate::wait_or_shutdown(std::time::Duration::ZERO)
+        {
+            spawn_locked(&app, &mut s);
+        } else if s.clients > 0
+            && stop_requested()
+            && !crate::wait_or_shutdown(std::time::Duration::ZERO)
+        {
+            // A client arrived after stop_flag was observed; respawn cleanly.
+            spawn_locked(&app, &mut s);
+        }
     }));
 }
 
@@ -185,12 +212,22 @@ unsafe fn init_wasapi_capture() -> Result<
     let client: IAudioClient = device
         .Activate(CLSCTX_ALL, None)
         .map_err(|e| format!("activate IAudioClient: {e}"))?;
+    struct CoTaskMemGuard(*mut core::ffi::c_void);
+    impl Drop for CoTaskMemGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { CoTaskMemFree(Some(self.0 as *const _)) };
+            }
+        }
+    }
+
     let fmt_ptr = client
         .GetMixFormat()
         .map_err(|e| format!("GetMixFormat: {e}"))?;
     if fmt_ptr.is_null() {
         return Err("GetMixFormat returned null".into());
     }
+    let _fmt_guard = CoTaskMemGuard(fmt_ptr as *mut _);
     let fmt = AudioFormat::parse(fmt_ptr);
 
     let event = CreateEventW(None, false, false, PCWSTR::null()).ok();
@@ -219,7 +256,6 @@ unsafe fn init_wasapi_capture() -> Result<
                 fmt_ptr,
                 None,
             );
-            CoTaskMemFree(Some(fmt_ptr as *const _));
             let fmt = fmt.ok_or_else(|| "unsupported mix format".to_string())?;
             r2.map_err(|e| format!("Initialize(loopback): {e}"))?;
             let capture: IAudioCaptureClient = client2
@@ -241,7 +277,6 @@ unsafe fn init_wasapi_capture() -> Result<
             None,
         )
     };
-    CoTaskMemFree(Some(fmt_ptr as *const _));
     let fmt = fmt.ok_or_else(|| "unsupported mix format".to_string())?;
     res.map_err(|e| format!("Initialize(loopback): {e}"))?;
     let capture: IAudioCaptureClient = client
@@ -349,10 +384,25 @@ fn capture_loop(app: &AppHandle, stop_flag: &AtomicBool) -> Result<(), String> {
         );
 
         let mut invalidated = false;
+        let mut paused_client = false;
         while !stop_flag.load(Ordering::SeqCst) {
             if PAUSED.load(Ordering::Relaxed) {
-                std::thread::sleep(std::time::Duration::from_millis(80));
+                if !paused_client {
+                    unsafe {
+                        let _ = client.Stop();
+                    }
+                    paused_client = true;
+                }
+                if crate::wait_or_shutdown(std::time::Duration::from_millis(80)) {
+                    break;
+                }
                 continue;
+            }
+            if paused_client {
+                unsafe {
+                    let _ = client.Start();
+                }
+                paused_client = false;
             }
             if let Some(ref ev) = event_guard {
                 unsafe {
@@ -403,7 +453,12 @@ fn capture_loop(app: &AppHandle, stop_flag: &AtomicBool) -> Result<(), String> {
             } else {
                 FPS.load(Ordering::Relaxed).max(5)
             };
-            if last_emit.elapsed().as_millis() as u32 * target_fps >= 1000 {
+            if last_emit
+                .elapsed()
+                .as_millis()
+                .saturating_mul(target_fps as u128)
+                >= 1000
+            {
                 last_emit = std::time::Instant::now();
                 let _ = app.emit(
                     "floaty-audio-levels",
@@ -463,11 +518,13 @@ impl AudioFormat {
         const WAVE_FORMAT_PCM: u16 = 1;
         const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
         const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
+        // KSDATAFORMAT_SUBTYPE_PCM = {00000001-0000-0010-8000-00aa00389b71}
         // KSDATAFORMAT_SUBTYPE_IEEE_FLOAT = {00000003-0000-0010-8000-00aa00389b71}
+        const SUBTYPE_PCM_DATA1: u32 = 0x0000_0001;
         const SUBTYPE_FLOAT_DATA1: u32 = 0x0000_0003;
-        const SUBTYPE_FLOAT_DATA2: u16 = 0x0000;
-        const SUBTYPE_FLOAT_DATA3: u16 = 0x0010;
-        const SUBTYPE_FLOAT_DATA4: [u8; 8] = [0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71];
+        const SUBTYPE_DATA2: u16 = 0x0000;
+        const SUBTYPE_DATA3: u16 = 0x0010;
+        const SUBTYPE_DATA4: [u8; 8] = [0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71];
 
         if ptr.is_null() {
             return None;
@@ -481,10 +538,16 @@ impl AudioFormat {
                 }
                 let ext = std::ptr::read_unaligned(ptr as *const WAVEFORMATEXTENSIBLE);
                 let g = ext.SubFormat;
-                g.data1 == SUBTYPE_FLOAT_DATA1
-                    && g.data2 == SUBTYPE_FLOAT_DATA2
-                    && g.data3 == SUBTYPE_FLOAT_DATA3
-                    && g.data4 == SUBTYPE_FLOAT_DATA4
+                let tail_ok = g.data2 == SUBTYPE_DATA2
+                    && g.data3 == SUBTYPE_DATA3
+                    && g.data4 == SUBTYPE_DATA4;
+                if tail_ok && g.data1 == SUBTYPE_FLOAT_DATA1 {
+                    true
+                } else if tail_ok && g.data1 == SUBTYPE_PCM_DATA1 {
+                    false
+                } else {
+                    return None;
+                }
             }
             WAVE_FORMAT_PCM => false,
             _ => return None,
@@ -492,7 +555,15 @@ impl AudioFormat {
         if f.nChannels == 0 || f.nSamplesPerSec == 0 {
             return None;
         }
-        if !is_float && f.wBitsPerSample != 16 && f.wBitsPerSample != 32 {
+        if is_float {
+            if f.wBitsPerSample != 32 {
+                return None;
+            }
+        } else if f.wBitsPerSample != 16 && f.wBitsPerSample != 32 {
+            return None;
+        }
+        let expected_align = (f.nChannels as usize).checked_mul(f.wBitsPerSample as usize / 8)?;
+        if expected_align == 0 || (f.nBlockAlign as usize) != expected_align {
             return None;
         }
         Some(AudioFormat {
@@ -504,7 +575,10 @@ impl AudioFormat {
     }
 
     fn bytes_for(&self, frames: usize) -> usize {
-        frames * self.channels * (self.bits as usize / 8)
+        frames
+            .checked_mul(self.channels)
+            .and_then(|n| n.checked_mul(self.bits as usize / 8))
+            .unwrap_or(0)
     }
 
     #[inline]
@@ -772,5 +846,62 @@ mod tests {
         stop();
         assert_eq!(STATE.lock().unwrap().clients, 0);
         assert!(!is_running());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn audio_format_rejects_malformed_or_unsupported_mix_formats() {
+        use windows::Win32::Media::Audio::WAVEFORMATEX;
+        // 0 channels / 0 block align must be rejected
+        let zero = WAVEFORMATEX {
+            wFormatTag: 1, // WAVE_FORMAT_PCM
+            nChannels: 0,
+            nSamplesPerSec: 48_000,
+            nAvgBytesPerSec: 0,
+            nBlockAlign: 0,
+            wBitsPerSample: 16,
+            cbSize: 0,
+        };
+        assert!(unsafe { AudioFormat::parse(&zero) }.is_none());
+
+        // Non-PCM / non-IEEE-float tag (e.g. compressed format 0x0055 MP3) must be rejected
+        let mp3 = WAVEFORMATEX {
+            wFormatTag: 0x0055,
+            nChannels: 2,
+            nSamplesPerSec: 48_000,
+            nAvgBytesPerSec: 192_000,
+            nBlockAlign: 4,
+            wBitsPerSample: 16,
+            cbSize: 0,
+        };
+        assert!(unsafe { AudioFormat::parse(&mp3) }.is_none());
+
+        // Mismatched nBlockAlign must be rejected
+        let bad_align = WAVEFORMATEX {
+            wFormatTag: 1,
+            nChannels: 2,
+            nSamplesPerSec: 48_000,
+            nAvgBytesPerSec: 192_000,
+            nBlockAlign: 8, // expected 4 for 2ch * 16bit
+            wBitsPerSample: 16,
+            cbSize: 0,
+        };
+        assert!(unsafe { AudioFormat::parse(&bad_align) }.is_none());
+
+        // Valid 16-bit stereo PCM is accepted
+        let pcm = WAVEFORMATEX {
+            wFormatTag: 1,
+            nChannels: 2,
+            nSamplesPerSec: 48_000,
+            nAvgBytesPerSec: 192_000,
+            nBlockAlign: 4,
+            wBitsPerSample: 16,
+            cbSize: 0,
+        };
+        let parsed = unsafe { AudioFormat::parse(&pcm) }.expect("valid 16-bit PCM");
+        assert_eq!(parsed.channels, 2);
+        assert_eq!(parsed.bits, 16);
+        assert!(!parsed.is_float);
+        assert_eq!(parsed.bytes_for(usize::MAX), 0);
     }
 }

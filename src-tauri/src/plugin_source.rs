@@ -28,28 +28,28 @@ struct Attempt {
 
 type Key = (String, String);
 
-// shortcut: the cache lives in memory, so a restart fetches again; upgrade when restarts must not refetch: keep the last result and its time in the record's data
-static ATTEMPTS: Mutex<Option<HashMap<Key, Attempt>>> = Mutex::new(None);
 type FetchOutcome = Result<String, String>;
-type InFlightMap = HashMap<Key, watch::Receiver<Option<FetchOutcome>>>;
-static IN_FLIGHT: LazyLock<Mutex<InFlightMap>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+#[derive(Default)]
+struct SourceCache {
+    attempts: HashMap<Key, Attempt>,
+    in_flight: HashMap<Key, watch::Receiver<Option<FetchOutcome>>>,
+}
+
+// shortcut: the cache lives in memory, so a restart fetches again; upgrade when restarts must not refetch: keep the last result and its time in the record's data
+static SOURCE_CACHE: LazyLock<Mutex<SourceCache>> =
+    LazyLock::new(|| Mutex::new(SourceCache::default()));
 
 /// Drop cached source responses for one plugin (called on install/replace/uninstall).
 pub(crate) fn invalidate(kind: &str) {
-    if let Ok(mut guard) = ATTEMPTS.lock() {
-        if let Some(map) = guard.as_mut() {
-            map.retain(|(k, _), _| k != kind);
-        }
-    }
+    let mut cache = SOURCE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    cache.attempts.retain(|(k, _), _| k != kind);
 }
 
 /// Drop all cached source responses (called on plugin folder rescan).
 pub(crate) fn invalidate_all() {
-    if let Ok(mut guard) = ATTEMPTS.lock() {
-        if let Some(map) = guard.as_mut() {
-            map.clear();
-        }
-    }
+    let mut cache = SOURCE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    cache.attempts.clear();
 }
 
 /// The text of a plugin's declared source, fetched at most once per its cadence.
@@ -105,11 +105,12 @@ pub(crate) async fn floaty_source(
             }
             impl Drop for InFlightGuard {
                 fn drop(&mut self) {
-                    IN_FLIGHT
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .remove(&self.key);
                     if let Some(tx) = self.tx.take() {
+                        SOURCE_CACHE
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .in_flight
+                            .remove(&self.key);
                         let _ = tx.send(Some(Err("source fetch cancelled".into())));
                     }
                 }
@@ -134,20 +135,17 @@ enum Acquire {
 }
 
 fn acquire(key: &Key, cadence: Duration) -> Acquire {
-    {
-        let guard = ATTEMPTS.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(attempt) = guard.as_ref().and_then(|map| map.get(key)) {
-            if attempt.at.elapsed() < cadence {
-                return Acquire::Cached(attempt.outcome.clone());
-            }
+    let mut cache = SOURCE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(attempt) = cache.attempts.get(key) {
+        if attempt.at.elapsed() < cadence {
+            return Acquire::Cached(attempt.outcome.clone());
         }
     }
-    let mut flight = IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(rx) = flight.get(key) {
+    if let Some(rx) = cache.in_flight.get(key) {
         return Acquire::Wait(rx.clone());
     }
     let (tx, rx) = watch::channel(None);
-    flight.insert(key.clone(), rx);
+    cache.in_flight.insert(key.clone(), rx);
     Acquire::Leader(tx)
 }
 
@@ -156,26 +154,31 @@ fn finish_leader(
     tx: &watch::Sender<Option<Result<String, String>>>,
     outcome: Result<String, String>,
 ) {
-    record(key, outcome.clone());
-    IN_FLIGHT
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(key);
+    {
+        let mut cache = SOURCE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        cache.attempts.insert(
+            key.clone(),
+            Attempt {
+                at: Instant::now(),
+                outcome: outcome.clone(),
+            },
+        );
+        cache.in_flight.remove(key);
+    }
     let _ = tx.send(Some(outcome));
 }
 
 #[cfg(test)]
 fn claim(key: &Key, cadence: Duration) -> Option<Result<String, String>> {
-    let mut guard = ATTEMPTS.lock().unwrap_or_else(|e| e.into_inner());
-    let map = guard.get_or_insert_with(HashMap::new);
-    match map.get_mut(key) {
+    let mut cache = SOURCE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    match cache.attempts.get_mut(key) {
         Some(attempt) if attempt.at.elapsed() < cadence => Some(attempt.outcome.clone()),
         Some(attempt) => {
             attempt.at = Instant::now();
             None
         }
         None => {
-            map.insert(
+            cache.attempts.insert(
                 key.clone(),
                 Attempt {
                     at: Instant::now(),
@@ -187,10 +190,10 @@ fn claim(key: &Key, cadence: Duration) -> Option<Result<String, String>> {
     }
 }
 
+#[cfg(test)]
 fn record(key: &Key, outcome: Result<String, String>) {
-    let mut guard = ATTEMPTS.lock().unwrap_or_else(|e| e.into_inner());
-    let map = guard.get_or_insert_with(HashMap::new);
-    map.insert(
+    let mut cache = SOURCE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    cache.attempts.insert(
         key.clone(),
         Attempt {
             at: Instant::now(),
@@ -263,6 +266,7 @@ fn client_for(host: &str, addrs: &[SocketAddr]) -> Result<reqwest::Client, Strin
     let _ = rustls::crypto::ring::default_provider().install_default();
     // shortcut: GET only, no headers, no key; upgrade when a source needs a key: the Windows credential store, with headers set in Rust only
     reqwest::Client::builder()
+        .no_proxy()
         .https_only(true)
         .timeout(FETCH_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none())

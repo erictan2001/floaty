@@ -124,12 +124,26 @@ pub fn should_roll(bytes: u64) -> bool {
 }
 
 /// Push the live log back one, dropping the oldest: `log` → `.1` → `.2` → `.3`.
-pub fn roll(path: &Path) {
+///
+/// Stages the live log first so if another process holds a lock on `floaty.log`,
+/// existing rotated logs `.1`..`.3` are preserved untouched and `false` is returned.
+pub fn roll(path: &Path) -> bool {
+    let mut staging_name = path.as_os_str().to_os_string();
+    staging_name.push(".rolling");
+    let staging = PathBuf::from(staging_name);
+    let _ = std::fs::remove_file(&staging);
+    if std::fs::rename(path, &staging).is_err() {
+        return false;
+    }
     let _ = std::fs::remove_file(rolled(path, LOG_KEEP));
     for n in (1..LOG_KEEP).rev() {
         let _ = std::fs::rename(rolled(path, n), rolled(path, n + 1));
     }
-    let _ = std::fs::rename(path, rolled(path, 1));
+    if std::fs::rename(&staging, rolled(path, 1)).is_err() {
+        let _ = std::fs::rename(&staging, path);
+        return false;
+    }
+    true
 }
 
 /// How many rolled-over files are sitting beside the live log.
@@ -227,6 +241,12 @@ mod tests {
         assert_eq!(rolled_count(&log), 3);
         // ...and the names are siblings of the log, not a mangled extension
         assert!(rolled(&log, 1).to_string_lossy().ends_with("floaty.log.1"));
+        // rolling a missing file fails cleanly and preserves existing rotated backups
+        assert!(!roll(&log));
+        assert_eq!(
+            std::fs::read_to_string(rolled(&log, 1)).unwrap(),
+            "generation 3\n"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 

@@ -75,9 +75,17 @@ mod win {
         // OLE keeps a raw pointer to each target, so these must outlive the call.
         static HELD: RefCell<HashMap<isize, IDropTarget>> = RefCell::new(HashMap::new());
         // `RegisterDragDrop` on a browser-owned window is a cross-process call and
-        // can pump messages, so a walk can be re-entered from inside itself.
+        // can pump messages, so a walk can be re-entered from inside itself — possibly
+        // for a different overlay label on another monitor.
         static WALKING: Cell<bool> = const { Cell::new(false) };
-        static AGAIN: Cell<bool> = const { Cell::new(false) };
+        static PENDING_LABELS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    }
+
+    struct WalkingGuard;
+    impl Drop for WalkingGuard {
+        fn drop(&mut self) {
+            WALKING.set(false);
+        }
     }
 
     #[derive(Clone, serde::Serialize)]
@@ -113,6 +121,12 @@ mod win {
         }
     }
 
+    fn write_effect(effect: *mut DROPEFFECT, value: DROPEFFECT) {
+        if !effect.is_null() {
+            unsafe { *effect = value };
+        }
+    }
+
     impl IDropTarget_Impl for OverlayDropTarget_Impl {
         fn DragEnter(
             &self,
@@ -122,6 +136,9 @@ mod win {
             effect: *mut DROPEFFECT,
         ) -> WinResult<()> {
             let Some(data) = data.as_ref() else {
+                self.entered.set(false);
+                self.effect.set(DROPEFFECT_NONE);
+                write_effect(effect, DROPEFFECT_NONE);
                 return Ok(());
             };
             let mut paths = Vec::new();
@@ -129,7 +146,7 @@ mod win {
             if !got {
                 self.entered.set(false);
                 self.effect.set(DROPEFFECT_NONE);
-                unsafe { *effect = DROPEFFECT_NONE };
+                write_effect(effect, DROPEFFECT_NONE);
                 return Ok(());
             }
             self.entered.set(true);
@@ -141,7 +158,7 @@ mod win {
                     position: Position { x: pt.x, y: pt.y },
                 },
             );
-            unsafe { *effect = DROPEFFECT_COPY };
+            write_effect(effect, DROPEFFECT_COPY);
             Ok(())
         }
 
@@ -159,7 +176,7 @@ mod win {
                     },
                 );
             }
-            unsafe { *effect = self.effect.get() };
+            write_effect(effect, self.effect.get());
             Ok(())
         }
 
@@ -178,10 +195,11 @@ mod win {
             effect: *mut DROPEFFECT,
         ) -> WinResult<()> {
             if !self.entered.replace(false) {
-                unsafe { *effect = DROPEFFECT_NONE };
+                write_effect(effect, DROPEFFECT_NONE);
                 return Ok(());
             }
             let Some(data) = data.as_ref() else {
+                write_effect(effect, DROPEFFECT_NONE);
                 return Ok(());
             };
             let mut paths = Vec::new();
@@ -199,8 +217,10 @@ mod win {
                         position: Position { x: pt.x, y: pt.y },
                     },
                 );
+                write_effect(effect, DROPEFFECT_COPY);
+            } else {
+                write_effect(effect, DROPEFFECT_NONE);
             }
-            unsafe { *effect = DROPEFFECT_COPY };
             Ok(())
         }
     }
@@ -226,18 +246,37 @@ mod win {
             return false;
         };
         let guard = StgMediumGuard(medium);
-        let hdrop = HDROP(unsafe { guard.0.u.hGlobal }.0 as _);
-        for i in 0..unsafe { DragQueryFileW(hdrop, u32::MAX, None) } {
+        if guard.0.tymed != TYMED_HGLOBAL.0 as u32 {
+            return false;
+        }
+        let hglobal = unsafe { guard.0.u.hGlobal };
+        if hglobal.is_invalid() {
+            return false;
+        }
+        let hdrop = HDROP(hglobal.0 as _);
+        let count = unsafe { DragQueryFileW(hdrop, u32::MAX, None) };
+        if count == 0 {
+            return false;
+        }
+        let mut pushed = 0usize;
+        for i in 0..count {
             let len = unsafe { DragQueryFileW(hdrop, i, None) } as usize;
+            if len == 0 {
+                continue;
+            }
             let mut buf = vec![0u16; len + 1];
-            unsafe { DragQueryFileW(hdrop, i, Some(&mut buf)) };
+            let written = unsafe { DragQueryFileW(hdrop, i, Some(&mut buf)) } as usize;
+            if written == 0 {
+                continue;
+            }
             push(
-                PathBuf::from(OsString::from_wide(&buf[..len]))
+                PathBuf::from(OsString::from_wide(&buf[..written.min(len)]))
                     .display()
                     .to_string(),
             );
+            pushed += 1;
         }
-        true
+        pushed > 0
     }
 
     /// Every window under `top`, at any depth, in one list.
@@ -263,17 +302,31 @@ mod win {
     /// this module that registers anything.
     fn settle(app: &AppHandle, label: &str) {
         if WALKING.replace(true) {
-            AGAIN.set(true);
+            PENDING_LABELS.with(|q| {
+                let mut pending = q.borrow_mut();
+                if !pending.iter().any(|l| l == label) {
+                    pending.push(label.to_string());
+                }
+            });
             return;
         }
+        let _guard = WalkingGuard;
+        let mut current = label.to_string();
         loop {
-            AGAIN.set(false);
-            walk(app, label);
-            if !AGAIN.get() {
-                break;
+            walk(app, &current);
+            let next = PENDING_LABELS.with(|q| {
+                let mut pending = q.borrow_mut();
+                if pending.is_empty() {
+                    None
+                } else {
+                    Some(pending.remove(0))
+                }
+            });
+            match next {
+                Some(next_label) => current = next_label,
+                None => break,
             }
         }
-        WALKING.set(false);
     }
 
     /// Give every window under the overlay our target, unless it already carries

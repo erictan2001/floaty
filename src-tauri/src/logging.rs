@@ -53,13 +53,14 @@ pub(crate) fn log_line(app: &AppHandle, msg: &str) {
     if diagnostics::should_roll(size) {
         // Drop the open handle before renaming the active log file on Windows.
         *guard = None;
-        diagnostics::roll(&path);
-        let _ = writeln!(
-            rolled_note,
-            "{} log was {} — rolled to floaty.log.1",
-            timestamp(),
-            diagnostics::human_bytes(size)
-        );
+        if diagnostics::roll(&path) {
+            let _ = writeln!(
+                rolled_note,
+                "{} log was {} — rolled to floaty.log.1",
+                timestamp(),
+                diagnostics::human_bytes(size)
+            );
+        }
     }
 
     let need_open = guard.as_ref().is_none_or(|sink| sink.path != path);

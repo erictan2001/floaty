@@ -8,10 +8,9 @@ use tauri::{AppHandle, Emitter};
 
 // ---------- undo ----------
 
-/// Remember the records an action is about to change, so one press can put them
-/// back. Call it *before* the change: `undo::add_disk` and `undo::add_created`
-/// fill in the rest while the action runs.
-pub(crate) fn checkpoint(app: &AppHandle, label: &str, ids: &[&str]) {
+/// Remember the records an action is about to change, returning a step token so
+/// `undo::add_disk_for` and `undo::add_created_for` attach to this exact step.
+pub(crate) fn checkpoint_token(app: &AppHandle, label: &str, ids: &[&str]) -> u64 {
     let restore: Vec<undo::Restore> = store::with(app, |s| {
         ids.iter()
             .map(|id| undo::Restore {
@@ -20,11 +19,16 @@ pub(crate) fn checkpoint(app: &AppHandle, label: &str, ids: &[&str]) {
             })
             .collect()
     });
-    let depth = undo::push(label, restore);
+    let (token, depth) = undo::push_token(label, restore);
     log_line(
         app,
         &format!("undo: '{label}' can be undone ({depth} on the stack)"),
     );
+    token
+}
+
+pub(crate) fn checkpoint(app: &AppHandle, label: &str, ids: &[&str]) {
+    let _ = checkpoint_token(app, label, ids);
 }
 
 /// Would this step change anything?
@@ -77,7 +81,8 @@ pub(crate) fn apply_disk(op: &undo::DiskOp) -> Result<String, String> {
             if to.exists() {
                 return Err(format!("'{}' is in the way", op.to));
             }
-            std::fs::rename(from, to).map_err(|e| format!("'{}' -> '{}': {e}", op.from, op.to))?;
+            placement::move_no_replace(from, to)
+                .map_err(|e| format!("'{}' -> '{}': {e}", op.from, op.to))?;
             Ok(format!("'{}' -> '{}'", op.from, op.to))
         }
         undo::DiskAction::Discard => {
@@ -116,7 +121,8 @@ pub(crate) fn reverse_disk(op: &undo::DiskOp) -> Result<String, String> {
             if from.exists() {
                 return Err(format!("'{}' is in the way", op.from));
             }
-            std::fs::rename(to, from).map_err(|e| format!("'{}' -> '{}': {e}", op.to, op.from))?;
+            placement::move_no_replace(to, from)
+                .map_err(|e| format!("'{}' -> '{}': {e}", op.to, op.from))?;
             Ok(format!("'{}' back to '{}'", op.to, op.from))
         }
         undo::DiskAction::Discard => {
@@ -131,7 +137,8 @@ pub(crate) fn reverse_disk(op: &undo::DiskOp) -> Result<String, String> {
                     return Ok(format!("'{}' left in place (not empty)", op.from));
                 }
             } else {
-                std::fs::remove_file(path).map_err(|e| format!("'{}': {e}", op.from))?;
+                // Recycle created files rather than permanently deleting them.
+                shell_ops::recycle(path).map_err(|e| format!("'{}': {e}", op.from))?;
             }
             Ok(format!("'{}' taken away again", op.from))
         }
@@ -151,19 +158,18 @@ pub(crate) fn live_record(app: &AppHandle) -> impl Fn(&str) -> Option<serde_json
 }
 
 /// Put a step's records into the store: the ones it names come back, the ones it created go
-/// away. Returns how many of each, and the ids to re-emit whether they exist now or not.
-///
-/// Shared by undo and redo, because a step means the same thing in both directions — only
-/// the state it carries differs.
+/// away. Returns `(restored, removed, touched)` where each touched item tracks `(id, was_on_top)`
+/// so layer transitions unmount from the old overlay before mounting in the new one.
 pub(crate) fn apply_step_records(
     app: &AppHandle,
     step: &undo::Step,
-) -> (usize, usize, Vec<String>) {
+) -> (usize, usize, Vec<(String, Option<bool>)>) {
     let mut restored = 0usize;
     let mut removed = 0usize;
-    let mut touched: Vec<String> = Vec::new();
+    let mut touched: Vec<(String, Option<bool>)> = Vec::new();
     store::with(app, |s| {
         for entry in &step.restore {
+            let was_on_top = s.get(&entry.id).map(wants_on_top);
             match &entry.record {
                 Some(json) => match serde_json::from_value::<WidgetRecord>(json.clone()) {
                     Ok(rec) => {
@@ -172,7 +178,7 @@ pub(crate) fn apply_step_records(
                         // widget, and this one is not dying, it is coming home.
                         s.put(rec);
                         restored += 1;
-                        touched.push(entry.id.clone());
+                        touched.push((entry.id.clone(), was_on_top));
                     }
                     Err(err) => log_line(
                         app,
@@ -183,7 +189,7 @@ pub(crate) fn apply_step_records(
                     if s.remove(&entry.id).is_some() {
                         removed += 1;
                     }
-                    touched.push(entry.id.clone());
+                    touched.push((entry.id.clone(), was_on_top));
                 }
             }
         }
@@ -191,26 +197,42 @@ pub(crate) fn apply_step_records(
     (restored, removed, touched)
 }
 
-/// Rebuild exactly what changed. A remount covers both cases — a widget that was never on
-/// screen and one that is, since the page unmounts first — and a folder takes its item list
-/// with it.
-pub(crate) fn emit_step_changes(app: &AppHandle, touched: &[String]) {
-    let (now_here, now_gone): (Vec<WidgetRecord>, Vec<String>) = store::with(app, |s| {
-        touched
-            .iter()
-            .fold((Vec::new(), Vec::new()), |(mut here, mut gone), id| {
-                match s.get(id).cloned() {
-                    Some(rec) => here.push(rec),
-                    None => gone.push(id.clone()),
+/// Rebuild exactly what changed, handling desktop <-> top-overlay layer switches cleanly
+/// (unmount from old overlay -> reconcile top overlay -> mount in new overlay).
+pub(crate) fn emit_step_changes(app: &AppHandle, touched: &[(String, Option<bool>)]) {
+    let mut layer_changed: Vec<WidgetRecord> = Vec::new();
+    let mut same_layer: Vec<WidgetRecord> = Vec::new();
+    let mut now_gone: Vec<String> = Vec::new();
+
+    store::with(app, |s| {
+        for (id, was_on_top) in touched {
+            match s.get(id).cloned() {
+                Some(rec) => {
+                    let now_on_top = wants_on_top(&rec);
+                    if *was_on_top == Some(!now_on_top) {
+                        layer_changed.push(rec);
+                    } else {
+                        same_layer.push(rec);
+                    }
                 }
-                (here, gone)
-            })
+                None => now_gone.push(id.clone()),
+            }
+        }
     });
-    for rec in &now_here {
-        app.emit("floaty-widget-updated", rec).ok();
-    }
+
     for id in &now_gone {
         hide_widget(app, id);
+    }
+    for rec in &layer_changed {
+        app.emit("floaty-widget-removed", &rec.id).ok();
+    }
+    sync_top_overlay(app);
+    raise_top_layer(app);
+    for rec in &same_layer {
+        app.emit("floaty-widget-updated", rec).ok();
+    }
+    for rec in &layer_changed {
+        app.emit("floaty-widget-added", rec).ok();
     }
 }
 
@@ -342,10 +364,6 @@ fn floaty_undo_sync(app: &AppHandle) -> Result<undo::UndoReport, String> {
 
         let (restored, removed, touched) = apply_step_records(app, &step);
         emit_step_changes(app, &touched);
-        // Undoing a scene apply can move a floatie back across overlay layers;
-        // the same batch reconciliation the apply did is needed here.
-        sync_top_overlay(app);
-        raise_top_layer(app);
         // Only after the work succeeded: a redo that could not finish leaves the future
         // unreachable rather than half-applied.
         undo::push_redo(forward);
@@ -444,9 +462,6 @@ fn floaty_redo_sync(app: &AppHandle) -> Result<undo::UndoReport, String> {
 
         let (restored, removed, touched) = apply_step_records(app, &step);
         emit_step_changes(app, &touched);
-        // Redo of a scene apply is a scene apply again: reconcile the top layer.
-        sync_top_overlay(app);
-        raise_top_layer(app);
         undo::push_from_redo(back);
 
         let remaining = undo::redo_depth();

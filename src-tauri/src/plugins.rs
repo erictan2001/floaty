@@ -393,6 +393,16 @@ pub fn is_path_kind(kind: &str) -> bool {
     find(kind).map(|p| p.is_path_kind()).unwrap_or(false)
 }
 
+/// True when the kind stands for a folder-like group of desktop items.
+pub fn is_group_kind(kind: &str) -> bool {
+    if let Some(p) = installed(kind) {
+        return matches!(&p.desktop_item, Some(d) if d.group);
+    }
+    find(kind)
+        .and_then(|p| p.desktop_item.as_ref())
+        .is_some_and(|d| d.group)
+}
+
 /// True when the kind stands for something on disk at all: those get the shell
 /// verbs and a Recycle Bin delete.
 pub fn is_desktop_item(kind: &str) -> bool {
@@ -524,6 +534,16 @@ fn validate_plugin_sizes(json: &serde_json::Value) -> Result<PluginSizes, String
     };
     let min_size = pair("minSize");
     let max_size = pair("maxSize");
+    if let Some((mw, mh)) = min_size {
+        if !(1.0..=4000.0).contains(&mw) || !(1.0..=4000.0).contains(&mh) {
+            return Err(format!("minSize {mw}x{mh} is outside 1..4000"));
+        }
+    }
+    if let Some((mw, mh)) = max_size {
+        if !(60.0..=4000.0).contains(&mw) || !(60.0..=4000.0).contains(&mh) {
+            return Err(format!("maxSize {mw}x{mh} is outside 60..4000"));
+        }
+    }
     if let (Some(a), Some(b)) = (min_size, max_size) {
         if a.0 > b.0 || a.1 > b.1 {
             return Err("minSize is larger than maxSize".into());
@@ -582,14 +602,14 @@ fn validate_entry_path(
             "entry {entry_rel:?} does not exist in the plugin folder"
         ));
     }
-    if let (Ok(canon_dir), Ok(canon_entry)) =
-        (std::fs::canonicalize(dir), std::fs::canonicalize(&entry))
-    {
-        if !canon_entry.starts_with(&canon_dir) {
-            return Err(format!(
-                "entry {entry_rel:?} points outside the plugin folder"
-            ));
-        }
+    let canon_dir = std::fs::canonicalize(dir)
+        .map_err(|e| format!("plugin folder could not be resolved: {e}"))?;
+    let canon_entry = std::fs::canonicalize(&entry)
+        .map_err(|e| format!("entry {entry_rel:?} could not be resolved: {e}"))?;
+    if !canon_entry.starts_with(&canon_dir) {
+        return Err(format!(
+            "entry {entry_rel:?} points outside the plugin folder"
+        ));
     }
     Ok(entry)
 }
@@ -685,7 +705,8 @@ pub fn read_plugin(dir: &std::path::Path) -> Result<InstalledPlugin, String> {
     let api = json
         .get("apiVersion")
         .and_then(|v| v.as_u64())
-        .unwrap_or_default() as u32;
+        .and_then(|v| u32::try_from(v).ok())
+        .unwrap_or_default();
     // A range, not an equality: the format is additive, so every older apiVersion
     // still loads with the surface it was written against, and only a *newer*
     // manifest (or a missing/garbage one) is refused.
@@ -753,7 +774,8 @@ pub fn read_plugin(dir: &std::path::Path) -> Result<InstalledPlugin, String> {
         layout_priority: json
             .get("layoutPriority")
             .and_then(|v| v.as_i64())
-            .unwrap_or(DEFAULT_LAYOUT_PRIORITY as i64) as i32,
+            .and_then(|v| i32::try_from(v).ok())
+            .unwrap_or(DEFAULT_LAYOUT_PRIORITY),
         sources,
         local_services,
         entry,

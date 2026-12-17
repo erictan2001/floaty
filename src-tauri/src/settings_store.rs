@@ -259,6 +259,18 @@ pub(crate) fn floaty_root_guard(root: String, app: AppHandle) -> RootGuard {
     root_preview(&asked, confirmed)
 }
 
+/// Gate sensitive administrative IPC commands to the Settings window only.
+pub(crate) fn require_settings_window(window: &tauri::WebviewWindow) -> Result<(), String> {
+    if window.label() == "settings" {
+        Ok(())
+    } else {
+        Err(format!(
+            "refused: administrative action is not allowed from window '{}'",
+            window.label()
+        ))
+    }
+}
+
 /// The folder the first-run screen or settings picked in the native dialog.
 static PICKED_ROOT: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
 /// The Live2D model library folder picked in the native dialog.
@@ -335,24 +347,34 @@ pub(crate) async fn floaty_pick_live2d_root(app: AppHandle) -> String {
 
 #[tauri::command]
 pub(crate) fn floaty_confirm_root(root: String, app: AppHandle) -> Result<RootGuard, String> {
-    let mut settings = load_settings(&app);
     let asked = root.trim().to_string();
     let picked = PICKED_ROOT
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
-    // Only the folder picked in the dialog, or the one already stored, can be adopted: the
-    // page cannot name a folder for the desktop to take.
-    if !asked.is_empty() && !same_path(&asked, &picked) && !same_path(&asked, &settings.files_root)
-    {
-        return Err("choose the desktop's folder in the dialog first".into());
-    }
-    let changed = !asked.is_empty() && !same_path(&asked, &settings.files_root);
+    let (settings, changed) = modify_settings(&app, |settings| -> Result<bool, String> {
+        // Only the folder picked in the dialog, or the one already stored, can be adopted: the
+        // page cannot name a folder for the desktop to take.
+        if !asked.is_empty()
+            && !same_path(&asked, &picked)
+            && !same_path(&asked, &settings.files_root)
+        {
+            return Err("choose the desktop's folder in the dialog first".into());
+        }
+        let changed = !asked.is_empty() && !same_path(&asked, &settings.files_root);
+        if changed {
+            settings.files_root = asked.clone();
+        }
+        settings.root_confirmed = true;
+        Ok(changed)
+    });
+    let changed = changed?;
     if changed {
-        settings.files_root = asked;
+        PICKED_ROOT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
-    settings.root_confirmed = true;
-    write_settings(&app, &settings);
     if !settings.files_root.trim().is_empty() {
         allow_asset_path(&app, &settings.files_root);
     }
@@ -478,13 +500,7 @@ fn file_mtime(path: &std::path::Path) -> Option<std::time::SystemTime> {
     std::fs::metadata(path).ok().and_then(|m| m.modified().ok())
 }
 
-/// Write the settings the way the settings pane does — pretty JSON, written
-/// atomically — for the few commands that change them on their own.
-///
-/// The previous *valid* copy is kept as `floaty-settings.bak` before writing the new
-/// file atomically, so an interrupted or malformed save never overwrites a good backup.
-pub(crate) fn write_settings(app: &AppHandle, settings: &FloatSettings) {
-    let _io = SETTINGS_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+fn write_settings_locked(app: &AppHandle, settings: &FloatSettings) {
     if SETTINGS_READ_ONLY.load(std::sync::atomic::Ordering::SeqCst) {
         log_line(
             app,
@@ -509,6 +525,30 @@ pub(crate) fn write_settings(app: &AppHandle, settings: &FloatSettings) {
     if let Ok(mut cache) = SETTINGS_CACHE.lock() {
         *cache = Some((path.clone(), file_mtime(&path), settings.clone()));
     }
+}
+
+/// Write the settings the way the settings pane does — pretty JSON, written
+/// atomically — for the few commands that change them on their own.
+///
+/// The previous *valid* copy is kept as `floaty-settings.bak` before writing the new
+/// file atomically, so an interrupted or malformed save never overwrites a good backup.
+pub(crate) fn write_settings(app: &AppHandle, settings: &FloatSettings) {
+    let _io = SETTINGS_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    write_settings_locked(app, settings);
+}
+
+/// Atomically load, mutate, and persist settings while holding `SETTINGS_IO_LOCK` so
+/// concurrent writers (plugin trust/toggles, Focus Flow, Settings UI) cannot clobber
+/// each other's fields.
+pub(crate) fn modify_settings<R>(
+    app: &AppHandle,
+    f: impl FnOnce(&mut FloatSettings) -> R,
+) -> (FloatSettings, R) {
+    let _io = SETTINGS_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = load_settings_locked(app);
+    let out = f(&mut s);
+    write_settings_locked(app, &s);
+    (s, out)
 }
 
 /// Fold the settings a file written before the float sliders were made honest.
@@ -558,13 +598,29 @@ pub(crate) fn load_settings(app: &AppHandle) -> FloatSettings {
     }
 
     let _io = SETTINGS_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    load_settings_locked(app)
+}
+
+fn load_settings_locked(app: &AppHandle) -> FloatSettings {
+    let path = settings_file(app);
+    let mtime = file_mtime(&path);
+    if let Ok(cache) = SETTINGS_CACHE.lock() {
+        if let Some((cached_path, cached_mtime, cached)) = cache.as_ref() {
+            if *cached_path == path && *cached_mtime == mtime {
+                return cached.clone();
+            }
+        }
+    }
+
     let mut read_error = false;
-    // An unreadable file is not a settings file with defaults: writing the
-    // defaults would replace the values the app could not read. Keep the file
-    // and stay read-only until it becomes readable again.
+    // An unreadable file (locked/permission error) is not defaults: stay read-only.
+    // Non-UTF-8 corruption (`InvalidData`) falls through to `.bak` recovery.
     if path.exists() {
         match std::fs::read_to_string(&path) {
             Ok(_) => SETTINGS_READ_ONLY.store(false, std::sync::atomic::Ordering::SeqCst),
+            Err(err) if err.kind() == std::io::ErrorKind::InvalidData => {
+                SETTINGS_READ_ONLY.store(false, std::sync::atomic::Ordering::SeqCst);
+            }
             Err(_) => {
                 read_error = true;
                 SETTINGS_READ_ONLY.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -640,8 +696,9 @@ pub(crate) fn load_settings(app: &AppHandle) -> FloatSettings {
         },
     };
     if !read_error {
+        let post_mtime = file_mtime(&path);
         if let Ok(mut cache) = SETTINGS_CACHE.lock() {
-            *cache = Some((path, mtime, resolved.clone()));
+            *cache = Some((path, post_mtime, resolved.clone()));
         }
     }
     resolved
@@ -653,80 +710,129 @@ pub(crate) async fn floaty_get_settings(app: AppHandle) -> FloatSettings {
 }
 
 #[tauri::command]
-pub(crate) fn floaty_set_settings(settings: FloatSettings, app: AppHandle) -> FloatSettings {
-    // icon_pipeline is the backend's own bookkeeping (it decides whether stored
-    // icons need re-resolving); the settings UI does not know about it, so keep
-    // whatever is already on disk instead of letting a save reset it to 0.
-    let stored = load_settings(&app);
-    let previous_root = stored.files_root.clone();
-    let stored_pipeline = stored.icon_pipeline;
-    let mut s = FloatSettings {
-        gravity: settings.gravity.clamp(0.0, 8000.0),
-        bounce: settings.bounce.clamp(0.0, 0.95),
-        single_click: match settings.single_click.as_str() {
-            "hop" | "nothing" => settings.single_click,
-            _ => "drop".to_string(),
-        },
-        double_click: match settings.double_click.as_str() {
-            "drop" | "nothing" => settings.double_click,
-            _ => "launch".to_string(),
-        },
-        live2d_root: if is_live2d_root_allowed(&settings.live2d_root, &stored.live2d_root) {
-            settings.live2d_root
-        } else {
-            stored.live2d_root.clone()
-        },
-        files_root: if is_files_root_allowed(&settings.files_root, &stored.files_root) {
-            settings.files_root
-        } else {
-            stored.files_root.clone()
-        },
-        disabled: settings.disabled,
-        stay_on_desktop: settings.stay_on_desktop,
-        start_on_boot: settings.start_on_boot,
-        animated_ratio: settings.animated_ratio.clamp(0.0, 100.0),
-        animation_mode: match settings.animation_mode.as_str() {
-            "sync" | "gentle" | "static" => settings.animation_mode,
-            _ => "wave".to_string(),
-        },
-        float_amplitude: settings.float_amplitude.clamp(0.0, 16.0),
-        float_period: settings.float_period.clamp(2.0, 60.0),
-        float_spread: settings.float_spread.clamp(0.0, 100.0),
-        confirm_remove: settings.confirm_remove,
-        viz_gain: settings.viz_gain.clamp(0.1, 4.0),
-        viz_fps: settings.viz_fps.clamp(5.0, 60.0),
-        sysmon_interval: settings.sysmon_interval.clamp(250.0, 10_000.0),
-        // A shortcut that does not parse is not saved: the alternative is a
-        // launcher that can never be opened again, and the typo would be invisible.
-        palette_shortcut: match palette::parse_shortcut(settings.palette_shortcut.trim()) {
-            Some(accelerator) => accelerator,
-            None => stored.palette_shortcut.clone(),
-        },
-        hide_in_fullscreen: settings.hide_in_fullscreen,
-        quiet_when_idle: settings.quiet_when_idle,
-        // Ten hours is not a threshold, it is a typo; zero means never.
-        idle_minutes: settings.idle_minutes.min(600),
-        // The approvals are the backend's own bookkeeping, like icon_pipeline: a
-        // settings form that does not show them must not be able to clear them.
-        plugin_trust: stored.plugin_trust.clone(),
-        plugin_trust_migrated: stored.plugin_trust_migrated,
-        icon_pipeline: stored_pipeline.max(settings.icon_pipeline),
-        // ...and so is the first-run answer (ADR 0004): the settings window has no
-        // row for it, so a save from there must not be able to put the guard back
-        // and block a user who has already answered. `floaty_confirm_root` is the
-        // only thing that sets it — and note that `stored` is the *file*, so a probe
-        // running with FLOATY_ROOT_CONFIRMED set does not write its override here.
-        root_confirmed: stored.root_confirmed,
-    };
-    // Start on boot is a registry entry, not a preference: write it now and, if
-    // that fails, put the old value back rather than save a checkbox that claims
-    // something Windows does not agree with.
-    if s.start_on_boot != stored.start_on_boot && !set_start_on_boot(&app, s.start_on_boot) {
-        s.start_on_boot = stored.start_on_boot;
+pub(crate) fn floaty_set_settings(
+    settings: FloatSettings,
+    window: tauri::WebviewWindow,
+    app: AppHandle,
+) -> FloatSettings {
+    if require_settings_window(&window).is_err() {
+        log_line(
+            &app,
+            &format!(
+                "[security] refused floaty_set_settings from window '{}'",
+                window.label()
+            ),
+        );
+        return load_settings(&app);
     }
-    write_settings(&app, &s);
+    let (s, (stored, newly_disabled, newly_enabled)) = modify_settings(&app, |cur| {
+        let stored = cur.clone();
+        let stored_pipeline = stored.icon_pipeline;
+        let mut next = FloatSettings {
+            gravity: settings.gravity.clamp(0.0, 8000.0),
+            bounce: settings.bounce.clamp(0.0, 0.95),
+            single_click: match settings.single_click.as_str() {
+                "hop" | "nothing" => settings.single_click,
+                _ => "drop".to_string(),
+            },
+            double_click: match settings.double_click.as_str() {
+                "drop" | "nothing" => settings.double_click,
+                _ => "launch".to_string(),
+            },
+            live2d_root: if is_live2d_root_allowed(&settings.live2d_root, &stored.live2d_root) {
+                settings.live2d_root
+            } else {
+                stored.live2d_root.clone()
+            },
+            files_root: if is_files_root_allowed(&settings.files_root, &stored.files_root) {
+                settings.files_root
+            } else {
+                stored.files_root.clone()
+            },
+            disabled: settings.disabled,
+            stay_on_desktop: settings.stay_on_desktop,
+            start_on_boot: settings.start_on_boot,
+            animated_ratio: settings.animated_ratio.clamp(0.0, 100.0),
+            animation_mode: match settings.animation_mode.as_str() {
+                "sync" | "gentle" | "static" => settings.animation_mode,
+                _ => "wave".to_string(),
+            },
+            float_amplitude: settings.float_amplitude.clamp(0.0, 16.0),
+            float_period: settings.float_period.clamp(2.0, 60.0),
+            float_spread: settings.float_spread.clamp(0.0, 100.0),
+            confirm_remove: settings.confirm_remove,
+            viz_gain: settings.viz_gain.clamp(0.1, 4.0),
+            viz_fps: settings.viz_fps.clamp(5.0, 60.0),
+            sysmon_interval: settings.sysmon_interval.clamp(250.0, 10_000.0),
+            // A shortcut that does not parse is not saved: the alternative is a
+            // launcher that can never be opened again, and the typo would be invisible.
+            palette_shortcut: match palette::parse_shortcut(settings.palette_shortcut.trim()) {
+                Some(accelerator) => accelerator,
+                None => stored.palette_shortcut.clone(),
+            },
+            hide_in_fullscreen: settings.hide_in_fullscreen,
+            quiet_when_idle: settings.quiet_when_idle,
+            // Ten hours is not a threshold, it is a typo; zero means never.
+            idle_minutes: settings.idle_minutes.min(600),
+            // The approvals are the backend's own bookkeeping, like icon_pipeline: a
+            // settings form that does not show them must not be able to clear them.
+            plugin_trust: stored.plugin_trust.clone(),
+            plugin_trust_migrated: stored.plugin_trust_migrated,
+            icon_pipeline: stored_pipeline.max(settings.icon_pipeline),
+            // ...and so is the first-run answer (ADR 0004): the settings window has no
+            // row for it, so a save from there must not be able to put the guard back
+            // and block a user who has already answered. `floaty_confirm_root` is the
+            // only thing that sets it — and note that `stored` is the *file*, so a probe
+            // running with FLOATY_ROOT_CONFIRMED set does not write its override here.
+            root_confirmed: stored.root_confirmed,
+        };
+        // Start on boot is a registry entry, not a preference: write it now and, if
+        // that fails, put the old value back rather than save a checkbox that claims
+        // something Windows does not agree with.
+        if next.start_on_boot != stored.start_on_boot
+            && !set_start_on_boot(&app, next.start_on_boot)
+        {
+            next.start_on_boot = stored.start_on_boot;
+        }
+        let newly_disabled: Vec<String> = next
+            .disabled
+            .iter()
+            .filter(|k| !stored.disabled.iter().any(|old| old == *k))
+            .cloned()
+            .collect();
+        let newly_enabled: Vec<String> = stored
+            .disabled
+            .iter()
+            .filter(|k| !next.disabled.iter().any(|cur| cur == *k))
+            .cloned()
+            .collect();
+        *cur = next;
+        (stored, newly_disabled, newly_enabled)
+    });
+    let previous_root = stored.files_root.clone();
+    for kind in &newly_disabled {
+        plugin_local::close_for_plugin(kind);
+        apply_plugin_visibility(&app, kind, false);
+    }
+    for kind in &newly_enabled {
+        apply_plugin_visibility(&app, kind, true);
+    }
+    if !newly_disabled.is_empty() || !newly_enabled.is_empty() {
+        app.emit("floaty-plugins-changed", &plugin_listing(&app))
+            .ok();
+    }
     if previous_root != s.files_root {
+        PICKED_ROOT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         purge_root_records(&app, &previous_root, &s.files_root);
+    }
+    if stored.live2d_root != s.live2d_root {
+        PICKED_LIVE2D_ROOT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
     if !s.files_root.trim().is_empty() {
         allow_asset_path(&app, &s.files_root);
@@ -749,10 +855,9 @@ pub(crate) fn floaty_set_settings(settings: FloatSettings, app: AppHandle) -> Fl
                     desktop_pin::apply_overlay_desktop_pin(&label, hwnd, s.stay_on_desktop);
                 } else if is_desktop_layer_label(&label) {
                     desktop_pin::apply_desktop_pin(&label, hwnd, s.stay_on_desktop);
-                } else if desktop_pin::restore_ordinary_window(hwnd) {
-                    // settings, the manager: ordinary windows. A settings save is
-                    // frequent enough to repair one that an earlier pass pinned,
-                    // and saying so is what makes the repair visible in the log.
+                } else if label == "settings" && desktop_pin::restore_ordinary_window(hwnd) {
+                    // Only the settings window is an ordinary taskbar/Alt-Tab window;
+                    // palette and the hidden manager stay tool/hidden windows.
                     log_line(
                         &app,
                         &format!(

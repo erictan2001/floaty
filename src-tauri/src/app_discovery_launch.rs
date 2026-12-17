@@ -31,8 +31,14 @@ pub(crate) fn collect_lnk(
         return;
     };
     for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
         let p = entry.path();
-        if p.is_dir() {
+        if ft.is_dir() {
             if depth < 2 {
                 collect_lnk(&p.to_string_lossy(), out, seen, depth + 1);
             }
@@ -180,10 +186,22 @@ pub(crate) fn try_extract_png_from_ico_bytes(bytes: &[u8]) -> Option<Vec<u8>> {
     best_data.map(|d| d.to_vec())
 }
 
+const MAX_FAST_ICON_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_URL_FILE_BYTES: u64 = 64 * 1024;
+
+fn is_unc_path(path: &str) -> bool {
+    let trimmed = path.trim();
+    trimmed.starts_with(r"\\") || trimmed.starts_with("//")
+}
+
 /// Instantly extract a PNG frame from an ICO file on disk in Rust (sub-millisecond)
 pub(crate) fn try_extract_fast_ico(ico_path: &str) -> Option<String> {
+    if is_unc_path(ico_path) {
+        return None;
+    }
     let p = std::path::Path::new(ico_path);
-    if !p.is_file() {
+    let meta = std::fs::metadata(p).ok()?;
+    if !meta.is_file() || meta.len() > MAX_FAST_ICON_BYTES {
         return None;
     }
     let bytes = std::fs::read(p).ok()?;
@@ -193,8 +211,12 @@ pub(crate) fn try_extract_fast_ico(ico_path: &str) -> Option<String> {
 
 /// Instantly extract Steam game and internet shortcut (.url) icons in Rust (sub-millisecond)
 pub(crate) fn try_extract_fast_url(url_path: &str) -> Option<String> {
+    if is_unc_path(url_path) {
+        return None;
+    }
     let p = std::path::Path::new(url_path);
-    if !p.is_file() {
+    let meta = std::fs::metadata(p).ok()?;
+    if !meta.is_file() || meta.len() > MAX_URL_FILE_BYTES {
         return None;
     }
     let content = std::fs::read_to_string(p).ok()?;
@@ -202,7 +224,8 @@ pub(crate) fn try_extract_fast_url(url_path: &str) -> Option<String> {
         let line = line.trim();
         if let Some(rest) = line.strip_prefix("IconFile=") {
             let ico_path = rest.trim();
-            if ico_path.ends_with(".ico") || ico_path.ends_with(".ICO") {
+            if !is_unc_path(ico_path) && (ico_path.ends_with(".ico") || ico_path.ends_with(".ICO"))
+            {
                 if let Some(data_url) = try_extract_fast_ico(ico_path) {
                     return Some(data_url);
                 }
@@ -731,7 +754,9 @@ while ($true) {
             $txt = [System.IO.File]::ReadAllText($p)
             if ($txt -match 'IconFile=([^\r\n]+)') {
                 $icoPath = $matches[1].Trim()
-                $b64 = Get-IconB64 $icoPath
+                if (-not $icoPath.StartsWith('\\') -and -not $icoPath.StartsWith('//')) {
+                    $b64 = Get-IconB64 $icoPath
+                }
             }
         } catch {}
     }
@@ -742,12 +767,12 @@ while ($true) {
             $sc = $sh.CreateShortcut($p)
             if (-not [string]::IsNullOrEmpty($sc.IconLocation)) {
                 $loc = ($sc.IconLocation -split ',')[0].Trim()
-                if (-not [string]::IsNullOrEmpty($loc) -and [System.IO.File]::Exists($loc)) {
+                if (-not [string]::IsNullOrEmpty($loc) -and -not $loc.StartsWith('\\') -and -not $loc.StartsWith('//') -and [System.IO.File]::Exists($loc)) {
                     $b64 = Get-IconB64 $loc
                 }
             }
             if ([string]::IsNullOrEmpty($b64) -and -not [string]::IsNullOrEmpty($sc.TargetPath)) {
-                if ([System.IO.File]::Exists($sc.TargetPath)) {
+                if (-not $sc.TargetPath.StartsWith('\\') -and -not $sc.TargetPath.StartsWith('//') -and [System.IO.File]::Exists($sc.TargetPath)) {
                     $b64 = Get-IconB64 $sc.TargetPath
                 }
             }
@@ -775,6 +800,7 @@ $writer.Flush()
             .spawn()
         {
             let stdin_handle = child.stdin.take();
+            let stdout_handle = child.stdout.take();
             let raw = std::thread::scope(|scope| {
                 if let Some(mut stdin) = stdin_handle {
                     let paths_ref = &still_needed;
@@ -785,11 +811,31 @@ $writer.Flush()
                         // `stdin` drops here so EOF reaches PowerShell cleanly while stdout is drained.
                     });
                 }
-                child.wait_with_output().ok().and_then(|out| {
-                    out.status
-                        .success()
-                        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
-                })
+                let out_reader = stdout_handle.map(|mut stdout| {
+                    scope.spawn(move || {
+                        use std::io::Read as _;
+                        let mut buf = Vec::new();
+                        let _ = stdout.read_to_end(&mut buf);
+                        buf
+                    })
+                });
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                let ok = loop {
+                    match child.try_wait() {
+                        Ok(Some(status)) => break status.success(),
+                        Ok(None) => {
+                            if std::time::Instant::now() >= deadline {
+                                let _ = child.kill();
+                                let _ = child.wait();
+                                break false;
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(25));
+                        }
+                        Err(_) => break false,
+                    }
+                };
+                let bytes = out_reader.and_then(|h| h.join().ok()).unwrap_or_default();
+                ok.then(|| String::from_utf8_lossy(&bytes).into_owned())
             });
             if let Some(raw) = raw {
                 for line in raw.lines() {

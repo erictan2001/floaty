@@ -89,13 +89,26 @@ pub(crate) fn sync_top_overlay_on_main(app: &AppHandle) -> Result<(), String> {
         .map_err(|_| "main thread top-overlay sync cancelled".to_string())
 }
 
+/// Sentinel for `DISPLAY_STATE` before Windows delivers the first power setting report.
+/// Note: Windows `GUID_CONSOLE_DISPLAY_STATE` values are `0` = off, `1` = on, `2` = dimmed.
+pub(crate) const DISPLAY_STATE_UNKNOWN: u64 = u64::MAX;
+
+pub(crate) fn display_state_label(state: u64) -> &'static str {
+    match state {
+        0 => "off",
+        1 => "on",
+        2 => "dimmed",
+        _ => "unknown",
+    }
+}
+
 /// Windows delivers power-setting changes through a pool thread when registered
 /// in callback mode, which is the whole point: the callback still lands while the
 /// app's own pumping thread is blocked, and it can therefore both *measure* the
 /// wake-up and do the recovery from a thread that is not stuck.
-/// 2 = no report yet, 1 = display on, 0 = display off
+/// `u64::MAX` = no report yet, 0 = display off, 1 = display on, 2 = display dimmed.
 pub(crate) static DISPLAY_STATE: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(2);
+    std::sync::atomic::AtomicU64::new(DISPLAY_STATE_UNKNOWN);
 /// when the display-on callback last ran, in ms since the process started
 pub(crate) static DISPLAY_ON_MS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
@@ -143,29 +156,25 @@ fn display_power_tx() -> &'static std::sync::mpsc::Sender<DisplayPowerMsg> {
                     DisplayPowerMsg::DisplayState { state, previous } => {
                         if previous != state {
                             if let Some(app) = shared_app() {
-                                let _ = app.emit(
-                                    "floaty-display-changed",
-                                    serde_json::json!({
-                                        "display": if state == 1 { "on" } else { "off" }
-                                    }),
-                                );
+                                if state == 0 || state == 1 {
+                                    let _ = app.emit(
+                                        "floaty-display-changed",
+                                        serde_json::json!({
+                                            "display": display_state_label(state)
+                                        }),
+                                    );
+                                }
                                 log_line(
                                     &app,
                                     &format!(
                                         "power: display {} (was {})",
-                                        if state == 1 { "on" } else { "off" },
-                                        if previous == 1 {
-                                            "on"
-                                        } else if previous == 0 {
-                                            "off"
-                                        } else {
-                                            "unknown"
-                                        }
+                                        display_state_label(state),
+                                        display_state_label(previous)
                                     ),
                                 );
                             }
                         }
-                        if state == 1 {
+                        if state == 1 && previous != 2 {
                             recover_windows("display back on (power callback)");
                         }
                     }
@@ -274,9 +283,16 @@ pub(crate) fn start_pump_watchdog() {
                 )
             };
             let ms = t0.elapsed().as_millis() as u64;
-            let _ = answered;
+            let still_valid = answered.0 != 0
+                || unsafe {
+                    windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(
+                        windows::Win32::Foundation::HWND(hwnd.0),
+                    ))
+                    .as_bool()
+                };
+            let hung = ms > 400 || (answered.0 == 0 && still_valid);
             let since = SLOW_SINCE.load(Ordering::SeqCst);
-            if (ms > 400 || answered.0 == 0) && since == 0 {
+            if hung && since == 0 {
                 SLOW_SINCE.store(elapsed_ms(), Ordering::SeqCst);
                 log_line(
                     &app,
@@ -284,7 +300,7 @@ pub(crate) fn start_pump_watchdog() {
                         "pump: the overlay did not answer for {ms}ms — the main thread is blocked"
                     ),
                 );
-            } else if ms <= 400 && answered.0 != 0 && since != 0 {
+            } else if !hung && answered.0 != 0 && since != 0 {
                 SLOW_SINCE.store(0, Ordering::SeqCst);
                 log_line(
                     &app,
@@ -305,7 +321,7 @@ pub(crate) static SHARED_APP: std::sync::OnceLock<AppHandle> = std::sync::OnceLo
 pub(crate) static RESUME_CLOCK: std::sync::OnceLock<std::time::Instant> =
     std::sync::OnceLock::new();
 pub(crate) static LAST_RESUME_MS: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
+    std::sync::atomic::AtomicU64::new(u64::MAX);
 
 /// The app handle, for the window procedures that only get an HWND.
 pub(crate) fn shared_app() -> Option<AppHandle> {
@@ -408,7 +424,7 @@ pub(crate) fn recover_windows(reason: &str) {
     }
     let now_ms = elapsed_ms();
     let last = LAST_RESUME_MS.load(Ordering::SeqCst);
-    if now_ms.saturating_sub(last) < 15_000 {
+    if last != u64::MAX && now_ms.saturating_sub(last) < 15_000 {
         return;
     }
     // One recovery, even if the power callback and a window message arrive
@@ -457,34 +473,54 @@ pub(crate) fn recover_windows(reason: &str) {
         ),
     );
 
+    // Subclassing (`SetWindowSubclass`) must execute on the window's owning UI thread.
+    // Dispatch the pin/restore pass to the main thread with a bounded wait so a wedged
+    // UI thread never stalls the rest of wake recovery.
+    {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let handle = app.clone();
+        let stay_on_desktop = s.stay_on_desktop;
+        let pin_targets: Vec<(String, isize)> = windows
+            .iter()
+            .filter(|(label, _)| !presence_rules::is_hidden(label))
+            .filter_map(|(label, w)| w.hwnd().ok().map(|h| (label.clone(), h.0 as isize)))
+            .collect();
+        if app
+            .run_on_main_thread(move || {
+                for (label, hwnd) in pin_targets {
+                    if is_top_overlay_label(&label) {
+                        desktop_pin::apply_overlay_desktop_pin(&label, hwnd, false);
+                        // a wake-up can leave it buried under other topmost windows
+                        raise_top_layer(&handle);
+                    } else if is_desktop_overlay_label(&label) {
+                        // every screen's bottom overlay: re-applying the pin also puts it
+                        // back in its band after the display came on
+                        desktop_pin::apply_overlay_desktop_pin(&label, hwnd, stay_on_desktop);
+                    } else if is_desktop_layer_label(&label) {
+                        desktop_pin::apply_desktop_pin(&label, hwnd, stay_on_desktop);
+                    } else if label == "settings" && desktop_pin::restore_ordinary_window(hwnd) {
+                        log_line(
+                            &handle,
+                            &format!(
+                                "power: {label} handed back to the shell as an ordinary window"
+                            ),
+                        );
+                    }
+                }
+                let _ = tx.send(());
+            })
+            .is_ok()
+        {
+            let _ = rx.recv_timeout(std::time::Duration::from_secs(2));
+        }
+    }
+
     let mut suspects: Vec<String> = Vec::new();
     for (label, w) in &windows {
         if presence_rules::is_hidden(label) {
             continue;
         }
         if let Ok(hwnd) = w.hwnd() {
-            if is_top_overlay_label(label) {
-                desktop_pin::apply_overlay_desktop_pin(label, hwnd.0 as isize, false);
-                // a wake-up can leave it buried under other topmost windows
-                raise_top_layer(&app);
-            } else if is_desktop_overlay_label(label) {
-                // every screen's bottom overlay: re-applying the pin also puts it
-                // back in its band after the display came on
-                desktop_pin::apply_overlay_desktop_pin(label, hwnd.0 as isize, s.stay_on_desktop);
-            } else if is_desktop_layer_label(label) {
-                desktop_pin::apply_desktop_pin(label, hwnd.0 as isize, s.stay_on_desktop);
-            } else if desktop_pin::restore_ordinary_window(hwnd.0 as isize) {
-                // The settings window is a normal window and has to stay one:
-                // this pass used to desktop-pin *every* label it did not
-                // recognise, which took the settings window's taskbar button
-                // away and gave it the desktop shell as its owner — after which
-                // minimizing it lost it and dragging it slid about behind the
-                // other windows. Give it back, and say so.
-                log_line(
-                    &app,
-                    &format!("power: {label} handed back to the shell as an ordinary window"),
-                );
-            }
             // Raw Win32, on purpose: this is what wakes the compositor and makes
             // Chromium re-evaluate occlusion. Going through the webview's own API
             // queues behind the very renderer we are trying to wake — measured: a
@@ -701,14 +737,7 @@ pub(crate) fn floaty_heartbeat(label: String, visibility: Option<String>, app: A
         m.insert(label.clone(), (now, visibility.clone()));
     }
     if !first && previous_visibility != visibility {
-        let display = DISPLAY_STATE.load(std::sync::atomic::Ordering::SeqCst);
-        let display = if display == 1 {
-            "on"
-        } else if display == 0 {
-            "off"
-        } else {
-            "unknown"
-        };
+        let display = display_state_label(DISPLAY_STATE.load(std::sync::atomic::Ordering::SeqCst));
         log_line(
             &app,
             &format!(
@@ -740,10 +769,11 @@ pub(crate) fn floaty_heartbeat(label: String, visibility: Option<String>, app: A
 
     // A page that believes it is hidden while the display is on is Chromium's
     // stale occlusion verdict, and a hidden page has its timers throttled — this
-    // is the "widgets are stuck" state. Nudge the window so it re-checks; if it
-    // still insists half a minute later, rebuild the page. Checked on every beat,
-    // not just the first one.
-    if visibility == "hidden"
+    // is the "widgets are stuck" state. Only applies to desktop-layer windows;
+    // the hidden manager window and a user-minimized settings window are supposed
+    // to be hidden.
+    if is_desktop_layer_label(&label)
+        && visibility == "hidden"
         && DISPLAY_STATE.load(std::sync::atomic::Ordering::SeqCst) == 1
         && !presence_rules::is_hidden(&label)
     {
@@ -814,7 +844,7 @@ pub(crate) fn floaty_heartbeat(label: String, visibility: Option<String>, app: A
 /// Replace a wedged window: nothing the page or the webview API does can be
 /// trusted by this point, so close it for real and build it again.
 pub(crate) fn recreate_window(app: &AppHandle, label: &str) {
-    if is_desktop_layer_label(label) {
+    if is_desktop_overlay_label(label) || is_top_overlay_label(label) {
         if let Some(w) = app.get_webview_window(label) {
             let _ = w.destroy();
         }

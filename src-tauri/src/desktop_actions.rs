@@ -72,31 +72,31 @@ pub(crate) fn remember_drop(paths: &[std::path::PathBuf]) {
 }
 
 /// The paths in `asked` that a recent drop named, spelled as the drop spelled them.
+/// Consumes each matched entry so a drop cannot be replayed after it is handled.
 fn taken_from_drop(asked: &[String]) -> Vec<String> {
-    let drops = DROPS.lock().unwrap_or_else(|e| e.into_inner());
-    matching_drops(&drops, std::time::Instant::now(), asked)
+    let mut drops = DROPS.lock().unwrap_or_else(|e| e.into_inner());
+    take_matching_drops(&mut drops, std::time::Instant::now(), asked)
 }
 
 /// The rule behind `taken_from_drop`, with the clock and the memory handed in.
-fn matching_drops(
-    drops: &[(std::time::Instant, std::path::PathBuf)],
+fn take_matching_drops(
+    drops: &mut Vec<(std::time::Instant, std::path::PathBuf)>,
     now: std::time::Instant,
     asked: &[String],
 ) -> Vec<String> {
-    let fresh: Vec<String> = drops
-        .iter()
-        .filter(|(at, _)| now.duration_since(*at) < DROP_WINDOW)
-        .map(|(_, p)| p.to_string_lossy().into_owned())
-        .collect();
-    asked
-        .iter()
-        .filter_map(|wanted| {
-            fresh
-                .iter()
-                .find(|known| path_key(known) == path_key(wanted))
-                .cloned()
-        })
-        .collect()
+    drops.retain(|(at, _)| now.duration_since(*at) < DROP_WINDOW);
+    let mut taken = Vec::new();
+    for wanted in asked {
+        let wanted_key = path_key(wanted);
+        if let Some(pos) = drops
+            .iter()
+            .position(|(_, p)| path_key(&p.to_string_lossy()) == wanted_key)
+        {
+            let (_, path) = drops.remove(pos);
+            taken.push(path.to_string_lossy().into_owned());
+        }
+    }
+    taken
 }
 
 #[cfg(test)]
@@ -108,7 +108,7 @@ mod drop_memory_tests {
     #[test]
     fn only_a_recent_drop_can_be_taken_and_it_is_taken_as_dropped() {
         let now = Instant::now();
-        let drops = vec![
+        let mut drops = vec![
             (
                 now - Duration::from_secs(60),
                 PathBuf::from(r"C:\Users\me\secret.txt"),
@@ -121,8 +121,12 @@ mod drop_memory_tests {
             r"C:\Windows\System32\calc.exe".to_string(),
         ];
         assert_eq!(
-            matching_drops(&drops, now, &asked),
+            take_matching_drops(&mut drops, now, &asked),
             vec![r"C:\Users\me\Desktop\Note.txt".to_string()]
+        );
+        assert!(
+            take_matching_drops(&mut drops, now, &asked).is_empty(),
+            "a consumed drop cannot be replayed"
         );
     }
 }
@@ -144,6 +148,16 @@ pub(crate) fn floaty_drop_paths(
     y: i32,
     app: AppHandle,
 ) -> Result<String, String> {
+    drop_paths_inner(paths, x, y, app, false)
+}
+
+fn drop_paths_inner(
+    paths: Vec<String>,
+    x: i32,
+    y: i32,
+    app: AppHandle,
+    force_copy: bool,
+) -> Result<String, String> {
     let root = files_root_dir(&app).ok_or("no folder is being watched")?;
     // Only what the person dropped or pasted counts: a path the page merely names does not.
     let dropped = taken_from_drop(&paths);
@@ -158,7 +172,9 @@ pub(crate) fn floaty_drop_paths(
     if incoming.is_empty() {
         return Err("nothing that still exists was dropped".into());
     }
-    let folder_hit = folder_under(&app, x as f64, y as f64);
+    let root_str = root.to_string_lossy().into_owned();
+    let folder_hit = folder_under(&app, x as f64, y as f64)
+        .filter(|(_, dir)| is_under_root(&root_str, &dir.to_string_lossy()));
     let dest_dir = folder_hit
         .as_ref()
         .map(|(_, dir)| dir.clone())
@@ -170,7 +186,7 @@ pub(crate) fn floaty_drop_paths(
         .filter(|id| !id.is_empty())
         .into_iter()
         .collect();
-    checkpoint(&app, "drop", &folder_ids);
+    let token = checkpoint_token(&app, if force_copy { "paste" } else { "drop" }, &folder_ids);
     let existing_before: std::collections::HashSet<String> = if !into_a_folder {
         store::with(&app, |s| s.iter().map(|r| r.id.clone()).collect())
     } else {
@@ -180,7 +196,7 @@ pub(crate) fn floaty_drop_paths(
     let mut refused: Vec<String> = Vec::new();
     for path in &incoming {
         let path_text = path.to_string_lossy();
-        let inside = is_under_root(&root.to_string_lossy(), &path_text);
+        let inside = is_under_root(&root_str, &path_text);
         if inside && !into_a_folder {
             // already here: this drop is a move, not an import
             landed.push(path.to_string_lossy().into_owned());
@@ -190,10 +206,13 @@ pub(crate) fn floaty_drop_paths(
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        // Where a drop lands is the *desktop's* rule, not the merge's: the merge is about
-        // two things the user already has, where a shortcut is the conservative answer —
-        // dropping a file has to bring the file, the way Explorer would.
-        let how = exchange::arrival(path, inside, &dest_dir);
+        // Clipboard paste (`Ctrl+C` -> `Ctrl+Alt+V`) copies external files rather than
+        // cutting them out of their source folder; drag-and-drop uses Explorer's rule.
+        let how = if force_copy && !inside && !exchange::is_program_dir(path) {
+            exchange::Arrival::Copy
+        } else {
+            exchange::arrival(path, inside, &dest_dir)
+        };
         match how {
             exchange::Arrival::Move | exchange::Arrival::Copy => {
                 let copying = how == exchange::Arrival::Copy;
@@ -218,9 +237,12 @@ pub(crate) fn floaty_drop_paths(
                     Ok(dest) => {
                         let dest_str = dest.to_string_lossy().into_owned();
                         if copying {
-                            undo::add_disk(undo::DiskOp::discard(&dest_str));
+                            undo::add_disk_for(token, undo::DiskOp::discard(&dest_str));
                         } else {
-                            undo::add_disk(undo::DiskOp::moved(&path.to_string_lossy(), &dest_str));
+                            undo::add_disk_for(
+                                token,
+                                undo::DiskOp::moved(&path.to_string_lossy(), &dest_str),
+                            );
                         }
                         log_line(
                             &app,
@@ -250,12 +272,12 @@ pub(crate) fn floaty_drop_paths(
                 match place_item_in_dir(&dest_dir, &item, Some(&root)) {
                     Ok((placed, log)) => {
                         if !path.exists() {
-                            undo::add_disk(undo::DiskOp::moved(
-                                &path.to_string_lossy(),
-                                &placed.target,
-                            ));
+                            undo::add_disk_for(
+                                token,
+                                undo::DiskOp::moved(&path.to_string_lossy(), &placed.target),
+                            );
                         } else if placed.target != path.to_string_lossy().as_ref() {
-                            undo::add_disk(undo::DiskOp::discard(&placed.target));
+                            undo::add_disk_for(token, undo::DiskOp::discard(&placed.target));
                         }
                         log_line(&app, &log);
                         landed.push(placed.target);
@@ -279,7 +301,7 @@ pub(crate) fn floaty_drop_paths(
                 .collect()
         });
         for cid in created_ids {
-            undo::add_created(&cid);
+            undo::add_created_for(token, &cid);
         }
     }
     // ...and then the records are placed where the pointer was, cascading so that five
@@ -368,7 +390,7 @@ pub(crate) fn clipboard_paste_at(x: i32, y: i32, app: AppHandle) -> Result<Strin
     }
     // The clipboard is the person's own: pasting is what they asked for, so its files count.
     remember_drop(&paths);
-    let report = floaty_drop_paths(
+    let report = drop_paths_inner(
         paths
             .iter()
             .map(|p| p.to_string_lossy().into_owned())
@@ -376,6 +398,7 @@ pub(crate) fn clipboard_paste_at(x: i32, y: i32, app: AppHandle) -> Result<Strin
         x,
         y,
         app.clone(),
+        true,
     )?;
     log_line(&app, &format!("paste: {report} (clipboard held {from})"));
     Ok(report)

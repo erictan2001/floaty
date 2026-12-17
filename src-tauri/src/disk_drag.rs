@@ -47,7 +47,8 @@ pub(crate) fn purge_root_records(app: &AppHandle, old_root: &str, new_root: &str
         return 0;
     }
     let ids: Vec<String> = store::with(app, |s| {
-        s.iter()
+        let doomed: Vec<String> = s
+            .iter()
             .filter(|rec| {
                 let Some(path) = record_path(rec) else {
                     return false;
@@ -58,10 +59,13 @@ pub(crate) fn purge_root_records(app: &AppHandle, old_root: &str, new_root: &str
                 under_old && !under_new
             })
             .map(|rec| rec.id.clone())
-            .collect()
+            .collect();
+        for id in &doomed {
+            s.remove(id);
+        }
+        doomed
     });
     for id in &ids {
-        store::with(app, |s| s.remove(id));
         hide_widget(app, id);
     }
     if !ids.is_empty() {
@@ -596,12 +600,25 @@ pub(crate) fn floaty_dropped_inner(
         }
     }
     let (target_id, target_kind) = hit?;
-    // Everything above is a read; from here on real files move, so this is the
-    // point where a merge becomes undoable. The folder the merge may create is
-    // noted by id below (`undo::add_created`), since it does not exist yet.
-    // The dragged icon is snapshotted at the place the drag *started* from, not the place
-    // it was dropped — which, for a merge, is inside the folder it just went into. Undo
-    // puts the file back out of the folder; this is what puts the icon back with it.
+    // Validate both the dragged item and the target before pushing an undo checkpoint
+    // or mutating the store, so invalid/vanished items never delete records or clear redo.
+    let mut dragged = store::with(&app, |s| {
+        let rec = s.get(&id)?;
+        let item = widget_as_folder_item(rec)?;
+        if item.target.trim().is_empty() {
+            return None;
+        }
+        s.get(&target_id)?;
+        Some(item)
+    })?;
+    let target_item_opt = if target_kind != "folder" {
+        Some(store::with(&app, |s| {
+            widget_as_folder_item(s.get(&target_id)?)
+        })?)
+    } else {
+        None
+    };
+
     log_line(
         &app,
         &format!(
@@ -611,28 +628,19 @@ pub(crate) fn floaty_dropped_inner(
                 .unwrap_or_else(|| "an unknown place".to_string())
         ),
     );
-    checkpoint_with_origin(
+    let token = checkpoint_with_origin(
         &app,
         "merge",
         &[&id, &target_id],
         origin.map(|(x, y)| (id.as_str(), x, y)),
     );
 
-    // snapshot the dragged item, then remove it (tombstone blocks its late
-    // saves from resurrecting it)
-    let mut dragged = store::with(&app, |s| {
-        let rec = s.get(&id)?;
-        let item = widget_as_folder_item(rec)?;
-        if item.target.trim().is_empty() {
-            return None;
-        }
-        s.remove(&id);
-        Some(item)
-    })?;
-    close_widget_async(&app, &id);
-
     // the pointed root, read once — outside the widget lock (it comes from disk)
     let root = files_root_dir(&app);
+    let root_str = root
+        .as_ref()
+        .map(|r| r.to_string_lossy().into_owned())
+        .unwrap_or_default();
 
     if target_kind == "folder" {
         let folder_path = store::with(&app, |s| s.get(&target_id).and_then(record_path));
@@ -640,7 +648,9 @@ pub(crate) fn floaty_dropped_inner(
         // so other desktop reads/writes are never blocked behind Explorer/disk I/O.
         if let Some(ref fpath) = folder_path {
             let dest_dir = std::path::Path::new(fpath);
-            if dest_dir.is_dir() {
+            let allowed_dest = !root_str.is_empty()
+                && (same_path(fpath, &root_str) || is_under_root(&root_str, fpath));
+            if allowed_dest && dest_dir.is_dir() {
                 let moved_from = dragged.target.clone();
                 let placed = match place_item_in_dir(dest_dir, &dragged, root.as_deref()) {
                     Ok((item, log)) => {
@@ -655,9 +665,12 @@ pub(crate) fn floaty_dropped_inner(
                 if let Some(placed) = placed {
                     dragged = placed;
                     if !std::path::Path::new(&moved_from).exists() {
-                        undo::add_disk(undo::DiskOp::moved(&moved_from, &dragged.target));
+                        undo::add_disk_for(
+                            token,
+                            undo::DiskOp::moved(&moved_from, &dragged.target),
+                        );
                     } else if dragged.target != moved_from {
-                        undo::add_disk(undo::DiskOp::discard(&dragged.target));
+                        undo::add_disk_for(token, undo::DiskOp::discard(&dragged.target));
                     }
                 }
             }
@@ -665,7 +678,8 @@ pub(crate) fn floaty_dropped_inner(
         if dragged.icon.is_empty() && !dragged.is_dir {
             dragged.icon = resolve_icon_url(&dragged.target).unwrap_or_default();
         }
-        store::with(&app, |s| {
+        // Atomically update folder and remove dragged item in one store lock.
+        let merged = store::with(&app, |s| {
             s.edit(&target_id, |rec| {
                 let mut items = folder_items(rec);
                 if !items
@@ -675,18 +689,22 @@ pub(crate) fn floaty_dropped_inner(
                     items.push(dragged);
                     set_folder_items(rec, &items);
                 }
-            })
-        })?;
+            })?;
+            s.remove(&id);
+            Some(())
+        });
+        merged?;
+        close_widget_async(&app, &id);
         app.emit("floaty-folder-changed", &target_id).ok();
         log_line(&app, &format!("merged {id} into folder {target_id}"));
         return Some(target_id);
     }
 
-    // target is an app icon: the two land in a *new folder in the pointed root*,
+    // target is an app/file icon: the two land in a *new folder in the pointed root*,
     // named the way Windows names one. The dragged files move into it; an app
     // icon, whose program lives outside the root, is carried in as a shortcut
     // file instead of being moved out of its install directory.
-    let titem = store::with(&app, |s| widget_as_folder_item(s.get(&target_id)?))?;
+    let titem = target_item_opt?;
 
     if let Some(dir) = root
         .as_deref()
@@ -700,7 +718,7 @@ pub(crate) fn floaty_dropped_inner(
     {
         // The folder is new on disk, so undoing this grouping has to take it
         // away again — after the items inside it have been moved back out.
-        undo::add_disk(undo::DiskOp::discard_dir(&dir.to_string_lossy()));
+        undo::add_disk_for(token, undo::DiskOp::discard_dir(&dir.to_string_lossy()));
         let sources = [titem.target.clone(), dragged.target.clone()];
         let mut placed: Vec<FolderItem> = Vec::new();
         let mut moved: Vec<(String, String)> = Vec::new();
@@ -720,14 +738,18 @@ pub(crate) fn floaty_dropped_inner(
         // alone). Which one happened is a question about the disk.
         for (source, target) in &moved {
             if !std::path::Path::new(source).exists() {
-                undo::add_disk(undo::DiskOp::moved(source, target));
+                undo::add_disk_for(token, undo::DiskOp::moved(source, target));
             } else if target != source {
-                undo::add_disk(undo::DiskOp::discard(target));
+                undo::add_disk_for(token, undo::DiskOp::discard(target));
             }
         }
         if !placed.is_empty() {
-            let trec = store::with(&app, |s| s.remove(&target_id))?;
+            let trec = store::with(&app, |s| {
+                s.remove(&id);
+                s.remove(&target_id)
+            })?;
             let (tx, ty) = (trec.x, trec.y);
+            close_widget_async(&app, &id);
             close_widget_async(&app, &target_id);
 
             // rescan the directory: items are files again (the shortcuts are new
@@ -746,7 +768,7 @@ pub(crate) fn floaty_dropped_inner(
             data["pinned"] = serde_json::Value::Bool(true);
             return match create_record_with(&app, "folder", data, Some((tx, ty))) {
                 Ok(rec) => {
-                    undo::add_created(&rec.id);
+                    undo::add_created_for(token, &rec.id);
                     log_line(
                         &app,
                         &format!(
@@ -775,13 +797,17 @@ pub(crate) fn floaty_dropped_inner(
             it.icon = resolve_icon_url(&it.target).unwrap_or_default();
         }
     }
-    let trec = store::with(&app, |s| s.remove(&target_id))?;
+    let trec = store::with(&app, |s| {
+        s.remove(&id);
+        s.remove(&target_id)
+    })?;
     let (tx, ty) = (trec.x, trec.y);
+    close_widget_async(&app, &id);
     close_widget_async(&app, &target_id);
     let data = serde_json::json!({ "name": "Folder", "items": items });
     match create_record_with(&app, "folder", data, Some((tx, ty))) {
         Ok(rec) => {
-            undo::add_created(&rec.id);
+            undo::add_created_for(token, &rec.id);
             log_line(&app, &format!("grouped {id} + {target_id} into {}", rec.id));
             Some(rec.id)
         }
@@ -824,14 +850,14 @@ pub(crate) fn floaty_ungroup(
     y: i32,
     app: AppHandle,
 ) -> Result<WidgetRecord, String> {
-    checkpoint(&app, "ungroup", &[&folder_id]);
-    let (mut item, folder_path) = store::with(&app, |s| -> Result<_, String> {
-        // Read-only until the record is really being changed, so a refusal below
-        // leaves the store as untouched as it found it.
+    // Validate inputs and capture before-state before pushing an undo checkpoint so
+    // an invalid call never wipes the redo stack.
+    let (mut item, folder_path, before_json) = store::with(&app, |s| -> Result<_, String> {
         let rec = s.get(&folder_id).ok_or("folder not found")?;
         if rec.kind != "folder" {
             return Err("not a folder".into());
         }
+        let before = serde_json::to_value(rec).ok();
         let folder_path = record_path(rec);
         let mut items = folder_items(rec);
         if index >= items.len() {
@@ -846,23 +872,40 @@ pub(crate) fn floaty_ungroup(
         {
             return Err("folder not found".into());
         }
-        Ok((item, folder_path))
+        Ok((item, folder_path, before))
     })?;
+    let (token, depth) = undo::push_token(
+        "ungroup",
+        vec![undo::Restore {
+            id: folder_id.clone(),
+            record: before_json,
+        }],
+    );
+    log_line(
+        &app,
+        &format!("undo: 'ungroup' can be undone ({depth} on the stack)"),
+    );
     app.emit("floaty-folder-changed", &folder_id).ok();
 
-    // Move file/directory out on disk to the parent directory
+    // Move file/directory out on disk to the parent directory, strictly inside files_root
     let src_path = std::path::PathBuf::from(&item.target);
+    let root_dir = files_root_dir(&app);
     if src_path.exists() {
         let dest_dir = ungroup_dest_dir(folder_path.as_deref(), &src_path);
 
-        if let Some(dest_dir_path) = dest_dir {
+        if let (Some(root_path), Some(dest_dir_path)) = (root_dir.as_ref(), dest_dir) {
+            let root_str = root_path.to_string_lossy();
+            let src_str = src_path.to_string_lossy();
+            let dest_str = dest_dir_path.to_string_lossy();
+            let src_in_root = is_under_root(&root_str, &src_str);
+            let dest_in_root =
+                same_path(&dest_str, &root_str) || is_under_root(&root_str, &dest_str);
             // One `if let` rather than a nested pair: this crate is edition 2021, where the
             // let-chain clippy would rather see is not available.
             let parent = src_path.parent().unwrap_or(&src_path);
-            if let Some(file_name) = src_path
-                .file_name()
-                .filter(|_| dest_dir_path.is_dir() && dest_dir_path != parent)
-            {
+            if let Some(file_name) = src_path.file_name().filter(|_| {
+                src_in_root && dest_in_root && dest_dir_path.is_dir() && dest_dir_path != parent
+            }) {
                 // The move's own outcome is the condition: nothing to do when the path did
                 // not change, and the log and the undo below only make sense if it moved.
                 // A failed move leaves the item where it is, so it becomes a floatie below
@@ -877,10 +920,13 @@ pub(crate) fn floaty_ungroup(
                                 dest_path.display()
                             ),
                         );
-                        undo::add_disk(undo::DiskOp::moved(
-                            &src_path.to_string_lossy(),
-                            &dest_path.to_string_lossy(),
-                        ));
+                        undo::add_disk_for(
+                            token,
+                            undo::DiskOp::moved(
+                                &src_path.to_string_lossy(),
+                                &dest_path.to_string_lossy(),
+                            ),
+                        );
                         item.target = dest_path.to_string_lossy().to_string();
                         item.name = dest_path
                             .file_name()
@@ -920,7 +966,7 @@ pub(crate) fn floaty_ungroup(
     };
 
     // the record this made is the other half of the undo
-    undo::add_created(&rec.id);
+    undo::add_created_for(token, &rec.id);
     log_line(
         &app,
         &format!(
@@ -951,13 +997,14 @@ pub(crate) fn floaty_rename_folder_dir(
     if !p.exists() {
         return Ok(());
     }
-    checkpoint(&app, "rename", &[&folder_id]);
+    placement::checked_name(&new_name)?;
+    let token = checkpoint_token(&app, "rename", &[&folder_id]);
     let dest = placement::rename_in_place(&p, &new_name)?;
     if dest == p {
         return Ok(());
     }
     let new_p_str = dest.to_string_lossy().to_string();
-    undo::add_disk(undo::DiskOp::moved(&old_p, &new_p_str));
+    undo::add_disk_for(token, undo::DiskOp::moved(&old_p, &new_p_str));
     let rescanned = try_scan_folder_items(&dest);
     if let Err(ref e) = rescanned {
         log_line(&app, &format!("rename: folder not rescanned: {e}"));
@@ -1071,18 +1118,6 @@ pub(crate) fn sync_root(
         purge_root_records(&app, &previous_root, &target_root);
     }
     allow_asset_path(&app, &target_root);
-
-    // Auto-enable plugins if disabled
-    let s = load_settings(&app);
-    if s.disabled.iter().any(|d| d == "app") {
-        set_plugin_enabled(&app, "app", true);
-    }
-    if s.disabled.iter().any(|d| d == "folder") {
-        set_plugin_enabled(&app, "folder", true);
-    }
-    if s.disabled.iter().any(|d| d == "file") {
-        set_plugin_enabled(&app, "file", true);
-    }
 
     let mut files_count = 0;
     let mut dirs_count = 0;
@@ -1306,6 +1341,7 @@ pub(crate) fn sync_root(
     // including ones that turn out to be nothing, or a folder that is simply
     // idle while OneDrive touches its metadata. With all three lists empty
     // nothing here changes the store, so `with` writes nothing.
+    let mut added_records: Vec<WidgetRecord> = Vec::new();
     let changed = store::with(&app, |s| {
         let mut changed = false;
         for (fid, items) in &updated_folders {
@@ -1313,8 +1349,22 @@ pub(crate) fn sync_root(
                 changed = true;
             }
         }
+        // Re-check live paths under the store lock so a concurrent drop/create during
+        // the directory scan cannot produce duplicate records for the same disk path.
+        let mut live_paths: HashSet<String> = s
+            .iter()
+            .filter_map(record_path)
+            .map(|p| crate::asset_scope::path_key(&p))
+            .collect();
         for rec in &new_records {
+            if let Some(p) = record_path(rec) {
+                let key = crate::asset_scope::path_key(&p);
+                if !live_paths.insert(key) {
+                    continue;
+                }
+            }
             s.put(rec.clone());
+            added_records.push(rec.clone());
             changed = true;
         }
         for id in &vanished {
@@ -1325,6 +1375,7 @@ pub(crate) fn sync_root(
         }
         changed
     });
+    let new_records = added_records;
 
     for (fid, _) in &updated_folders {
         app.emit("floaty-folder-changed", fid).ok();
@@ -1443,10 +1494,10 @@ pub(crate) fn apply_root_renames(app: &AppHandle, renames: &[(String, String)]) 
     let moved = store::with(app, |s| {
         let mut moved: Vec<WidgetRecord> = Vec::new();
         for (old, new) in renames {
-            let from = old.to_ascii_lowercase();
+            let from = crate::asset_scope::path_key(old);
             let hit = s
                 .iter()
-                .find(|w| record_path(w).is_some_and(|p| p.to_ascii_lowercase() == from))
+                .find(|w| record_path(w).is_some_and(|p| crate::asset_scope::path_key(&p) == from))
                 .map(|w| (w.id.clone(), plugins::path_key(&w.kind).unwrap_or_default()));
             let Some((id, key)) = hit else { continue };
             let label = std::path::Path::new(new)

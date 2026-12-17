@@ -65,10 +65,7 @@ static CURRENT: Mutex<Option<Watch>> = Mutex::new(None);
 /// wake-up recovery, so it must not restart a healthy watcher.
 pub fn retarget(root: Option<String>, app: AppHandle) {
     let wanted = root.map(|r| r.trim().to_string()).filter(|r| !r.is_empty());
-    let mut current = match CURRENT.lock() {
-        Ok(guard) => guard,
-        Err(_) => return,
-    };
+    let mut current = CURRENT.lock().unwrap_or_else(|e| e.into_inner());
 
     let already_watching = current.as_ref().is_some_and(|w| {
         Some(w.root.as_str()) == wanted.as_deref() && w.alive.load(Ordering::Relaxed)
@@ -160,7 +157,7 @@ fn watch_dir_session(
     let root_path = std::path::PathBuf::from(root);
 
     loop {
-        if stop.load(Ordering::Relaxed) {
+        if stop.load(Ordering::Relaxed) || crate::wait_or_shutdown(Duration::ZERO) {
             return true;
         }
         if dir.wait(POLL) {
@@ -229,7 +226,7 @@ fn watch_loop(
 ) {
     let mut reported_missing = false;
     loop {
-        if stop.load(Ordering::Relaxed) {
+        if stop.load(Ordering::Relaxed) || crate::wait_or_shutdown(Duration::ZERO) {
             return;
         }
         let mut dir = match DirWatch::open(std::path::Path::new(root)) {

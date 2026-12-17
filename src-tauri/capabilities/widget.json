@@ -5,14 +5,13 @@
   "windows": ["widget-*"],
   "permissions": [
     "core:default",
-    "dialog:default",
+    "dialog:allow-confirm",
     "core:window:allow-close",
-    "core:window:allow-hide",
     "core:window:allow-show",
     "core:window:allow-set-position",
     "core:window:allow-set-size",
     "core:window:allow-start-dragging",
-    "core:window:allow-cursor-position",
-    "core:window:allow-set-always-on-top"
+    "core:window:allow-set-always-on-top",
+    "core:window:allow-set-skip-taskbar"
   ]
 }

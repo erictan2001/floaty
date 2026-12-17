@@ -77,20 +77,13 @@ pub(crate) fn windows_desktop_dir() -> Option<std::path::PathBuf> {
         .map(|home| std::path::Path::new(&home).join("Desktop"))
 }
 
-/// True when the path is one this app manages (a desktop item), i.e. deleting
-/// the floatie may delete the file as well. Anything else is left alone —
-/// removing the floatie for an installed program must not uninstall it.
+/// True when the path is one this app manages (a desktop item under the configured
+/// `files_root`), i.e. deleting or renaming the floatie may touch the file on disk.
+/// Anything outside `files_root` is left alone so Floaty never mutates the real Windows
+/// Desktop when `files_root` is unset, isolated, or pointed elsewhere.
 pub(crate) fn is_desktop_item(app: &AppHandle, path: &str) -> bool {
     let root = load_settings(app).files_root;
-    if !root.trim().is_empty() && is_under_root(&root, path) {
-        return true;
-    }
-    if let Some(desktop) = windows_desktop_dir() {
-        if is_under_root(&desktop.to_string_lossy(), path) {
-            return true;
-        }
-    }
-    false
+    !root.trim().is_empty() && is_under_root(&root, path)
 }
 
 /// Delete a floatie the way the desktop would: a file or folder that lives on
@@ -99,9 +92,8 @@ pub(crate) fn is_desktop_item(app: &AppHandle, path: &str) -> bool {
 #[tauri::command]
 pub(crate) fn floaty_delete(id: String, app: AppHandle) -> Result<String, String> {
     let (kind, path) = widget_path(&app, &id)?;
-    let managed =
-        is_desktop_item(&app, &path) && (kind == "file" || kind == "folder" || kind == "app");
-    checkpoint(&app, "delete", &[&id]);
+    let managed = is_desktop_item(&app, &path) && plugins::is_desktop_item(&kind);
+    let token = checkpoint_token(&app, "delete", &[&id]);
     let note = if managed {
         // Where the file went is *reported*, not assumed: `FOF_ALLOWUNDO` asks for the
         // bin, and a volume whose bin is disabled (or too small for the file) deletes
@@ -109,7 +101,7 @@ pub(crate) fn floaty_delete(id: String, app: AppHandle) -> Result<String, String
         match shell_ops::recycle_checked(std::path::Path::new(&path))? {
             shell_ops::Recycled::ToBin => {
                 // one press puts the file back out of the bin and the floatie with it
-                undo::add_disk(undo::DiskOp::recycled(&path));
+                undo::add_disk_for(token, undo::DiskOp::recycled(&path));
                 format!("moved '{}' to the recycle bin", path)
             }
             shell_ops::Recycled::Permanently => {
@@ -167,12 +159,13 @@ pub(crate) fn floaty_rename(
     if !is_desktop_item(&app, &path) {
         return Err("only items on the desktop can be renamed on disk".into());
     }
-    checkpoint(&app, "rename", &[&id]);
+    placement::checked_name(&name)?;
+    let token = checkpoint_token(&app, "rename", &[&id]);
     let old = std::path::PathBuf::from(&path);
     let new_path = placement::rename_in_place(&old, &name)?;
     let old_str = old.to_string_lossy().to_string();
     let new_str = new_path.to_string_lossy().to_string();
-    undo::add_disk(undo::DiskOp::moved(&old_str, &new_str));
+    undo::add_disk_for(token, undo::DiskOp::moved(&old_str, &new_str));
     let new_name = new_path
         .file_name()
         .map(|f| f.to_string_lossy().to_string())
@@ -183,11 +176,15 @@ pub(crate) fn floaty_rename(
         s.edit(&id, |r| {
             if let Some(obj) = r.data.as_object_mut() {
                 obj.insert("name".to_string(), serde_json::Value::String(new_name));
-                if kind == "folder" {
-                    obj.insert(
-                        "path".to_string(),
-                        serde_json::Value::String(new_str.clone()),
-                    );
+                let path_field = plugins::path_key(&kind).unwrap_or_else(|| {
+                    if kind == "folder" {
+                        "path".to_string()
+                    } else {
+                        "target".to_string()
+                    }
+                });
+                obj.insert(path_field, serde_json::Value::String(new_str.clone()));
+                if plugins::is_group_kind(&kind) {
                     if let Some(serde_json::Value::Array(items)) = obj.get_mut("items") {
                         for item in items.iter_mut() {
                             if let Some(target_str) = item.get("target").and_then(|v| v.as_str()) {
@@ -206,11 +203,6 @@ pub(crate) fn floaty_rename(
                             }
                         }
                     }
-                } else {
-                    obj.insert(
-                        "target".to_string(),
-                        serde_json::Value::String(new_str.clone()),
-                    );
                 }
             }
             r.clone()
@@ -263,13 +255,25 @@ pub(crate) fn floaty_rename(
 }
 
 #[tauri::command]
-pub(crate) fn floaty_quit(app: AppHandle) {
+pub(crate) fn floaty_quit(window: tauri::WebviewWindow, app: AppHandle) -> Result<(), String> {
+    require_settings_window(&window)?;
     app.exit(0);
+    Ok(())
 }
 
 #[tauri::command]
 pub(crate) async fn floaty_log(msg: String, app: AppHandle) {
-    log_line(&app, &format!("webview: {msg}"));
+    const MAX_WEBVIEW_LOG_CHARS: usize = 4096;
+    let sanitized: String = msg
+        .chars()
+        .take(MAX_WEBVIEW_LOG_CHARS)
+        .map(|c| match c {
+            '\r' | '\n' => ' ',
+            c if c.is_control() => ' ',
+            c => c,
+        })
+        .collect();
+    log_line(&app, &format!("webview: {sanitized}"));
 }
 
 #[tauri::command]

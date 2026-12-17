@@ -164,6 +164,25 @@ pub fn arrangement(rect: Rect) -> String {
     format!("{},{} {}x{}", rect.x, rect.y, rect.w, rect.h)
 }
 
+/// Arrangement fingerprint across all individual monitors (including scale), so distinct
+/// multi-monitor layouts that share a union bounding box never collide.
+pub fn arrangement_of(screens: &[Screen]) -> String {
+    if screens.len() <= 1 {
+        return arrangement(union(screens));
+    }
+    let mut parts: Vec<String> = screens
+        .iter()
+        .map(|s| {
+            format!(
+                "{},{} {}x{}@{:.2}",
+                s.logical.x, s.logical.y, s.logical.w, s.logical.h, s.scale
+            )
+        })
+        .collect();
+    parts.sort();
+    parts.join(";")
+}
+
 /// The record-data key a given-up place is kept under.
 pub const DISPLACED: &str = "displaced";
 
@@ -274,8 +293,16 @@ pub fn place_without_overlap(
     gap: f64,
 ) -> (f64, f64) {
     let (mut x, mut y) = start;
-    let bottom = rect.bottom() - margin - h;
+    let top = rect.y + margin;
+    let bottom = (rect.bottom() - margin - h).max(top);
     let left = rect.x + margin;
+    let right = (rect.right() - margin - w).max(left);
+    // Step inward away from whichever horizontal edge the floatie arrived near.
+    let step_x = if (start.0 - left).abs() < (right - start.0).abs() {
+        w + gap
+    } else {
+        -(w + gap)
+    };
     for _ in 0..128 {
         if !taken
             .iter()
@@ -285,10 +312,9 @@ pub fn place_without_overlap(
         }
         y += h + gap;
         if y > bottom {
-            // The column is full: one step further in, back to the row it started at.
-            x -= w + gap;
-            y = start.1;
-            if x < left {
+            x += step_x;
+            y = top;
+            if x < left || x > right {
                 // Nowhere clear: the clamped spot is still better than nowhere.
                 return (start.0.round(), start.1.round());
             }
@@ -527,5 +553,55 @@ mod tests {
             Rect::new(near_bottom.0, near_bottom.1, w, h),
             Rect::new(1324.0, 800.0, w, h)
         ));
+
+        // From the left edge (e.g. a left monitor was unplugged), stepping must move
+        // *rightward* into the screen rather than off-screen negative, and wrap y to top.
+        let left_start = (24.0, 800.0);
+        let left_placed = place_without_overlap(
+            rect,
+            w,
+            h,
+            left_start,
+            &[Rect::new(24.0, 800.0, w, h), Rect::new(24.0, 920.0, w, h)],
+            24.0,
+            8.0,
+        );
+        assert!(
+            left_placed.0 > left_start.0,
+            "left edge should step inward rightward, got {left_placed:?}"
+        );
+        assert_eq!(left_placed.1, 24.0, "wrapped column starts at top margin");
+    }
+
+    #[test]
+    fn arrangement_of_distinguishes_per_monitor_splits_with_same_union() {
+        let one = vec![Screen {
+            key: "A".into(),
+            name: "A".into(),
+            physical: Rect::new(0.0, 0.0, 2000.0, 1000.0),
+            logical: Rect::new(0.0, 0.0, 2000.0, 1000.0),
+            scale: 1.0,
+            primary: true,
+        }];
+        let two = vec![
+            Screen {
+                key: "A".into(),
+                name: "A".into(),
+                physical: Rect::new(0.0, 0.0, 1000.0, 1000.0),
+                logical: Rect::new(0.0, 0.0, 1000.0, 1000.0),
+                scale: 1.0,
+                primary: true,
+            },
+            Screen {
+                key: "B".into(),
+                name: "B".into(),
+                physical: Rect::new(1000.0, 0.0, 1000.0, 1000.0),
+                logical: Rect::new(1000.0, 0.0, 1000.0, 1000.0),
+                scale: 1.0,
+                primary: false,
+            },
+        ];
+        assert_eq!(arrangement(union(&one)), arrangement(union(&two)));
+        assert_ne!(arrangement_of(&one), arrangement_of(&two));
     }
 }

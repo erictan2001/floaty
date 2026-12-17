@@ -21,33 +21,32 @@ type AppScan = (std::time::Instant, Vec<DiscoveredApp>);
 pub(crate) static APP_SCAN: std::sync::LazyLock<Mutex<Option<AppScan>>> =
     std::sync::LazyLock::new(|| Mutex::new(None));
 
-/// Normalized target paths returned by the most recent palette searches,
+/// Normalized target paths returned by the most recent palette search,
 /// so `floaty_palette_run` only opens targets surfaced by the backend itself.
 static LAST_PALETTE_TARGETS: std::sync::LazyLock<Mutex<HashSet<String>>> =
     std::sync::LazyLock::new(|| Mutex::new(HashSet::new()));
 
-fn is_allowed_palette_target(app: &AppHandle, raw_path: &str) -> bool {
+/// Command actions returned by the most recent `>` palette search,
+/// so `floaty_palette_run` refuses synthesized commands the backend never returned.
+static LAST_PALETTE_COMMANDS: std::sync::LazyLock<Mutex<Vec<palette::PaletteAction>>> =
+    std::sync::LazyLock::new(|| Mutex::new(Vec::new()));
+
+fn is_allowed_palette_target(raw_path: &str) -> bool {
     let key = asset_scope::path_key(raw_path);
     if key.is_empty() {
         return false;
     }
-    if LAST_PALETTE_TARGETS
+    LAST_PALETTE_TARGETS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .contains(&key)
-    {
-        return true;
-    }
-    if is_desktop_item(app, raw_path) || was_scanned(raw_path) {
-        return true;
-    }
-    store::with(app, |s| {
-        s.iter().any(|rec| {
-            record_path(rec)
-                .map(|p| asset_scope::same_path(&p, raw_path))
-                .unwrap_or(false)
-        })
-    })
+}
+
+fn is_allowed_palette_command(action: &palette::PaletteAction) -> bool {
+    LAST_PALETTE_COMMANDS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(action)
 }
 
 pub(crate) fn cached_apps() -> Vec<DiscoveredApp> {
@@ -90,7 +89,17 @@ pub(crate) fn palette_caption(name: &str, is_dir: bool) -> String {
 pub(crate) fn palette_search(app: &AppHandle, query: &str) -> Vec<palette::PaletteHit> {
     let trimmed = query.trim();
     if trimmed.starts_with('>') {
-        return search_actions(app, trimmed);
+        let hits = search_actions(app, trimmed);
+        LAST_PALETTE_TARGETS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        let mut cmds = LAST_PALETTE_COMMANDS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cmds.clear();
+        cmds.extend(hits.iter().filter_map(|h| h.command.clone()));
+        return hits;
     }
     let started = std::time::Instant::now();
     let settings = load_settings(app);
@@ -210,11 +219,20 @@ pub(crate) fn palette_search(app: &AppHandle, query: &str) -> Vec<palette::Palet
     }
 
     let keys: Vec<String> = candidates.iter().map(|(key, _)| key.clone()).collect();
+    let mut hits: Vec<palette::PaletteHit> = palette::rank(query, &keys, palette::MAX_HITS)
+        .into_iter()
+        .map(|index| candidates[index].1.clone())
+        .collect();
     {
+        LAST_PALETTE_COMMANDS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         let mut allowed = LAST_PALETTE_TARGETS
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        for (_, hit) in &candidates {
+        allowed.clear();
+        for hit in &hits {
             if let Some(p) = &hit.path {
                 let key = asset_scope::path_key(p);
                 if !key.is_empty() {
@@ -223,10 +241,6 @@ pub(crate) fn palette_search(app: &AppHandle, query: &str) -> Vec<palette::Palet
             }
         }
     }
-    let mut hits: Vec<palette::PaletteHit> = palette::rank(query, &keys, palette::MAX_HITS)
-        .into_iter()
-        .map(|index| candidates[index].1.clone())
-        .collect();
 
     // Icons last, and only for the rows that will actually be drawn. Resolving is a
     // PowerShell round trip the first time a path is seen, and paying it for
@@ -289,10 +303,20 @@ pub(crate) struct PaletteRun {
 #[tauri::command]
 pub(crate) async fn floaty_palette_run(
     hit: palette::PaletteHit,
+    window: tauri::WebviewWindow,
     app: AppHandle,
 ) -> Result<PaletteRun, String> {
+    if window.label() != palette::WINDOW_LABEL {
+        return Err("refused: palette actions may only run from the palette window".to_string());
+    }
     palette::hide(&app);
     if hit.kind == "command" {
+        let Some(action) = hit.command.as_ref() else {
+            return Err("this command row is not runnable".to_string());
+        };
+        if !is_allowed_palette_command(action) {
+            return Err("refused: command was not returned by launcher search".to_string());
+        }
         return run_action(&app, hit).await;
     }
     let path = hit.path.clone().unwrap_or_default();
@@ -301,7 +325,7 @@ pub(crate) async fn floaty_palette_run(
             if path.trim().is_empty() {
                 return Err("nothing to open".to_string());
             }
-            if !is_allowed_palette_target(&app, &path) {
+            if !is_allowed_palette_target(&path) {
                 return Err("refused: target was not returned by launcher search".to_string());
             }
             launch_target(&app, &path)?;

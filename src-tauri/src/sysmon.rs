@@ -20,9 +20,6 @@ use tauri::{AppHandle, Emitter};
 const MIN_INTERVAL_MS: u32 = 250;
 const MAX_INTERVAL_MS: u32 = 10_000;
 const DEFAULT_INTERVAL_MS: u32 = 1000;
-/// History depth the widget keeps for its graph (samples, not seconds).
-#[allow(dead_code)]
-pub const HISTORY: usize = 60;
 
 #[derive(Default)]
 struct SamplerLifecycle {
@@ -61,7 +58,13 @@ pub fn start(app: &AppHandle, interval_ms: Option<u32>) {
 }
 
 fn spawn_locked(app: &AppHandle, state: &mut SamplerLifecycle) {
-    if state.running || state.clients == 0 {
+    if state.clients == 0 {
+        return;
+    }
+    if state.running {
+        if let Some(flag) = &state.stop {
+            flag.store(false, Ordering::SeqCst);
+        }
         return;
     }
     let stop_flag = Arc::new(AtomicBool::new(false));
@@ -75,6 +78,9 @@ fn spawn_locked(app: &AppHandle, state: &mut SamplerLifecycle) {
         let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
         s.running = false;
         s.stop = None;
+        if s.clients > 0 && !crate::wait_or_shutdown(std::time::Duration::ZERO) {
+            spawn_locked(&app, &mut s);
+        }
     });
 }
 
@@ -158,6 +164,7 @@ fn sample_loop(app: &AppHandle, stop_flag: &AtomicBool) -> Result<(), String> {
     );
 
     let mut logged = false;
+    let mut gpu_failures: u32 = 0;
     while !stop_flag.load(Ordering::SeqCst) {
         // sleep in slices so removing the widget stops us promptly
         let period = INTERVAL_MS
@@ -165,16 +172,31 @@ fn sample_loop(app: &AppHandle, stop_flag: &AtomicBool) -> Result<(), String> {
             .clamp(MIN_INTERVAL_MS, MAX_INTERVAL_MS);
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(period as u64);
         while std::time::Instant::now() < deadline {
-            if stop_flag.load(Ordering::SeqCst) {
+            if stop_flag.load(Ordering::SeqCst)
+                || crate::wait_or_shutdown(std::time::Duration::from_millis(50))
+            {
                 return Ok(());
             }
-            std::thread::sleep(std::time::Duration::from_millis(50));
         }
 
         let (ram, used_mb, total_mb) = mem_sample();
+        let gpu_val = gpu.as_mut().map(|g| g.sample()).unwrap_or(-1.0);
+        if gpu_val < 0.0 {
+            gpu_failures = gpu_failures.saturating_add(1);
+            // Recreate the PDH query periodically after sleep/TDR invalidation.
+            if gpu_failures == 5 || (gpu_failures > 5 && gpu_failures.is_multiple_of(30)) {
+                if let Ok(fresh) = GpuMeter::new() {
+                    gpu = Some(fresh);
+                    gpu_failures = 0;
+                    crate::log_line(app, "[sysmon] recreated PDH GPU query");
+                }
+            }
+        } else {
+            gpu_failures = 0;
+        }
         let sample = SysmonSample {
             cpu: cpu.sample(),
-            gpu: gpu.as_mut().map(|g| g.sample()).unwrap_or(-1.0),
+            gpu: gpu_val,
             ram,
             mem_used_mb: used_mb,
             mem_total_mb: total_mb,
@@ -211,12 +233,14 @@ struct CpuMeter {
 impl CpuMeter {
     fn new() -> Self {
         CpuMeter {
-            prev: read_cpu_times(),
+            prev: read_cpu_times().unwrap_or((0, 0)),
         }
     }
 
     fn sample(&mut self) -> f32 {
-        let now = read_cpu_times();
+        let Some(now) = read_cpu_times() else {
+            return 0.0;
+        };
         let pct = cpu_percent(self.prev, now);
         self.prev = now;
         pct
@@ -224,7 +248,7 @@ impl CpuMeter {
 }
 
 #[cfg(windows)]
-fn read_cpu_times() -> (u64, u64) {
+fn read_cpu_times() -> Option<(u64, u64)> {
     use windows::Win32::Foundation::FILETIME;
     use windows::Win32::System::Threading::GetSystemTimes;
 
@@ -232,14 +256,11 @@ fn read_cpu_times() -> (u64, u64) {
     let mut kernel = FILETIME::default();
     let mut user = FILETIME::default();
     // kernel time already includes idle, so total = kernel + user
-    let ok = unsafe { GetSystemTimes(Some(&mut idle), Some(&mut kernel), Some(&mut user)) }.is_ok();
-    if !ok {
-        return (0, 0);
-    }
-    (
+    unsafe { GetSystemTimes(Some(&mut idle), Some(&mut kernel), Some(&mut user)) }.ok()?;
+    Some((
         filetime_u64(idle),
         filetime_u64(kernel) + filetime_u64(user),
-    )
+    ))
 }
 
 #[cfg(windows)]
@@ -316,7 +337,10 @@ impl GpuMeter {
                 &mut count,
                 None,
             );
-            if st == PDH_MORE_DATA {
+            for _ in 0..2 {
+                if st != PDH_MORE_DATA {
+                    break;
+                }
                 let needed_u64 = (size as usize).div_ceil(std::mem::size_of::<u64>());
                 if self.buf.len() < needed_u64 {
                     self.buf.resize(needed_u64, 0);
@@ -328,7 +352,8 @@ impl GpuMeter {
                     &mut count,
                     Some(self.buf.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W),
                 );
-            } else if st == 0 && count == 0 {
+            }
+            if st == 0 && count == 0 {
                 // no GPU instances this tick
                 return 0.0;
             }
@@ -351,10 +376,17 @@ impl GpuMeter {
                 if !is_3d_engine(&name) {
                     continue;
                 }
+                let v = it.FmtValue.Anonymous.doubleValue;
+                if !v.is_finite() {
+                    continue;
+                }
                 seen = true;
-                sum += it.FmtValue.Anonymous.doubleValue;
+                sum += v;
             }
             if !seen {
+                return 0.0;
+            }
+            if !sum.is_finite() {
                 return 0.0;
             }
             sum.clamp(0.0, 100.0) as f32

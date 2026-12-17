@@ -38,7 +38,8 @@ pub(crate) fn floaty_create(kind: String, app: AppHandle) -> Result<WidgetRecord
     // as a square, so refuse it with the reason instead.
     let settings = load_settings(&app);
     if plugins::find(&kind).is_none()
-        && !plugin_approved(&settings, &plugins_dir(&app).join(&kind), &kind)
+        && (!plugins::is_plugin_folder_name(&kind)
+            || !plugin_approved(&settings, &plugins_dir(&app).join(&kind), &kind))
     {
         return Err(format!(
             "{kind} is not approved — approve it in the Plugins tab first"
@@ -149,32 +150,27 @@ fn guard_save(
     live2d_root: &str,
     kind_allowed: bool,
 ) -> Result<(), String> {
+    if !incoming.data.is_object() {
+        return Err("widget data must be an object".into());
+    }
     match stored {
         Some(old) => {
             incoming.kind = old.kind.clone();
-            if is_path_kind(&old.kind) {
-                keep_field(incoming, Some(old), "target");
-            }
-            if old.kind == "folder" {
-                keep_field(incoming, Some(old), "path");
+            if let Some(key) = plugins::path_key(&old.kind) {
+                keep_field(incoming, Some(old), &key);
             }
         }
         None if !kind_allowed => {
             return Err(format!("{} is not an approved widget kind", incoming.kind));
         }
-        None if is_path_kind(&incoming.kind) => {
+        None => {
             return Err(format!(
-                "a new {} floatie has to come from the desktop",
+                "cannot create a new {} record via save",
                 incoming.kind
             ));
         }
-        None => {
-            if incoming.kind == "folder" {
-                keep_field(incoming, None, "path");
-            }
-        }
     }
-    if incoming.kind == "folder" {
+    if plugins::is_group_kind(&incoming.kind) {
         let mut items = folder_items(incoming);
         items.retain(|item| held.contains(&item.target));
         set_folder_items(incoming, &items);
@@ -297,6 +293,16 @@ mod tests {
         );
         guard_save(Some(&stored), &mut inside, &HashSet::new(), root, true).unwrap();
         assert_eq!(inside.data["model"], r"C:\Live2D\b\b.model3.json");
+    }
+
+    #[test]
+    fn guard_save_refuses_non_object_data_and_unsolicited_record_creation() {
+        let stored = rec("app-1", "app", serde_json::json!({ "target": r"C:\a.exe" }));
+        let mut null_data = rec("app-1", "app", serde_json::Value::Null);
+        assert!(guard_save(Some(&stored), &mut null_data, &HashSet::new(), "", true).is_err());
+
+        let mut brand_new_note = rec("note-999", "note", serde_json::json!({ "text": "spoofed" }));
+        assert!(guard_save(None, &mut brand_new_note, &HashSet::new(), "", true).is_err());
     }
 }
 

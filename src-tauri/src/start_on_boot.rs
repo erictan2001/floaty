@@ -38,7 +38,7 @@ fn should_manage_autostart(
     if is_debug_build || has_data_dir_override {
         return false;
     }
-    !exe.is_some_and(is_debug_target_exe)
+    exe.is_some_and(|p| !is_debug_target_exe(p))
 }
 
 #[cfg(any(windows, test))]
@@ -198,6 +198,9 @@ pub(crate) fn set_start_on_boot(app: &AppHandle, on: bool) -> bool {
             if let Some(exe) = exe.as_deref() {
                 let desired = format_run_value(exe);
                 if let Err(e) = win_reg::write_run_value(app_name, &desired) {
+                    if !already_enabled {
+                        let _ = manager.disable();
+                    }
                     log_line(
                         app,
                         &format!("autostart: FAILED to write quoted Run entry: {e}"),
@@ -292,6 +295,7 @@ mod tests {
             false,
             Some(uppercase_debug_exe)
         ));
+        assert!(!should_manage_autostart(false, false, None));
         assert!(should_manage_autostart(false, false, Some(release_exe)));
     }
 

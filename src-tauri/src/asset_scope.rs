@@ -85,6 +85,9 @@ pub(crate) fn path_key(path: &str) -> String {
         .replace('/', "\\")
         .trim_end_matches('\\')
         .to_ascii_lowercase();
+    if let Some(unc) = normalized.strip_prefix(r"\\?\unc\") {
+        return format!(r"\\{unc}");
+    }
     normalized
         .strip_prefix(r"\\?\")
         .unwrap_or(&normalized)
@@ -164,5 +167,9 @@ mod tests {
         assert!(same_path(r"C:\Users\me\Desktop\", "c:/users/ME/desktop"));
         assert!(!same_path(r"C:\Users\me\Desktop", r"C:\Users\me\Documents"));
         assert!(!same_path("", ""));
+        assert_eq!(
+            path_key(r"\\?\UNC\server\share\dir\"),
+            path_key(r"\\server\share\dir")
+        );
     }
 }

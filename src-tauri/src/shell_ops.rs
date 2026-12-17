@@ -95,7 +95,20 @@ pub fn recycle(path: &Path) -> Result<(), String> {
     if !path.exists() {
         return Err(format!("{} no longer exists", path.display()));
     }
-    let mut from = wide_multi(path);
+    // SHFileOperationW expects an absolute path without the verbatim `\\?\` prefix.
+    let resolved = std::fs::canonicalize(path)
+        .map(|p| {
+            let text = p.to_string_lossy();
+            if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+                PathBuf::from(format!(r"\\{rest}"))
+            } else if let Some(rest) = text.strip_prefix(r"\\?\") {
+                PathBuf::from(rest)
+            } else {
+                p
+            }
+        })
+        .unwrap_or_else(|_| path.to_path_buf());
+    let mut from = wide_multi(&resolved);
     let mut op = SHFILEOPSTRUCTW {
         wFunc: FO_DELETE,
         pFrom: windows::core::PCWSTR(from.as_mut_ptr()),
@@ -315,7 +328,8 @@ pub fn restore_from_bin(path: &str) -> Result<(), String> {
     if let Some(parent) = target.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
     }
-    std::fs::rename(&file, target).map_err(|e| format!("could not put '{path}' back: {e}"))?;
+    crate::placement::move_no_replace(&file, target)
+        .map_err(|e| format!("could not put '{path}' back: {e}"))?;
     // The metadata goes last: a crash in between leaves the file restored and a
     // stale row in the bin, which is visible and harmless — the other order
     // loses the file.

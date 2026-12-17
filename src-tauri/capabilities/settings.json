@@ -3,11 +3,5 @@
   "identifier": "settings",
   "description": "Capabilities for the Floaty settings window",
   "windows": ["settings"],
-  "permissions": [
-    "core:default",
-    "dialog:default",
-    "core:window:allow-close",
-    "core:window:allow-hide",
-    "core:window:allow-show"
-  ]
+  "permissions": ["core:default", "dialog:allow-open", "dialog:allow-confirm"]
 }

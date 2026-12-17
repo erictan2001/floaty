@@ -3,16 +3,6 @@
 //! Visibility is `pub(crate)` because the rest of the crate calls in across the module
 //! boundary now; nothing here changed shape on the way out.
 
-#![allow(unused_imports)]
-use crate::*;
-use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
-use std::fs;
-use std::sync::Mutex;
-use tauri::menu::{Menu, MenuItem};
-use tauri::tray::TrayIconBuilder;
-use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
-
 // ---------- desktop window pinning (stay on desktop / Win+D) ----------
 
 #[cfg(windows)]
@@ -150,7 +140,7 @@ pub(crate) mod desktop_pin {
             cx: i32,
             cy: i32,
             uFlags: u32,
-        ) -> isize;
+        ) -> i32;
         pub fn ShowWindow(hWnd: isize, nCmdShow: i32) -> i32;
         pub fn PostMessageW(hWnd: isize, Msg: u32, wParam: usize, lParam: isize) -> i32;
         pub fn IsWindowVisible(hWnd: isize) -> i32;
@@ -166,6 +156,18 @@ pub(crate) mod desktop_pin {
             ) -> isize,
             uIdSubclass: usize,
             dwRefData: usize,
+        ) -> i32;
+        pub fn RemoveWindowSubclass(
+            hWnd: isize,
+            pfnSubclass: unsafe extern "system" fn(
+                hWnd: isize,
+                uMsg: u32,
+                wParam: usize,
+                lParam: isize,
+                uIdSubclass: usize,
+                dwRefData: usize,
+            ) -> isize,
+            uIdSubclass: usize,
         ) -> i32;
         pub fn DefSubclassProc(hWnd: isize, uMsg: u32, wParam: usize, lParam: isize) -> isize;
         pub fn OpenInputDesktop(dwFlags: u32, fInherit: i32, dwDesiredAccess: u32) -> isize;
@@ -232,25 +234,34 @@ pub(crate) mod desktop_pin {
         ComGuard(hr == 0 || hr == 1)
     }
 
+    /// 4-byte-aligned Win32 `GUID` layout for `CoCreateInstance`.
+    #[repr(C)]
+    struct RawGuid(u32, u16, u16, [u8; 8]);
+
+    // CLSID_TaskbarList {56FDF342-FD6D-11d0-958A-006097C9A090}
+    const CLSID_TASKBAR_LIST: RawGuid = RawGuid(
+        0x56FD_F342,
+        0xFD6D,
+        0x11d0,
+        [0x95, 0x8A, 0x00, 0x60, 0x97, 0xC9, 0xA0, 0x90],
+    );
+    // IID_ITaskbarList {56FDF344-FD6D-11d0-958A-006097C9A090}
+    const IID_ITASKBAR_LIST: RawGuid = RawGuid(
+        0x56FD_F344,
+        0xFD6D,
+        0x11d0,
+        [0x95, 0x8A, 0x00, 0x60, 0x97, 0xC9, 0xA0, 0x90],
+    );
+
     pub fn delete_taskbar_tab(hwnd: isize) {
         let _com = init_com_apartment();
         unsafe {
-            // CLSID_TaskbarList {56FDF342-FD6D-11d0-958A-006097C9A090}
-            let clsid: [u8; 16] = [
-                0x42, 0xF3, 0xFD, 0x56, 0x6D, 0xFD, 0xd0, 0x11, 0x95, 0x8A, 0x00, 0x60, 0x97, 0xC9,
-                0xA0, 0x90,
-            ];
-            // IID_ITaskbarList {56FDF344-FD6D-11d0-958A-006097C9A090}
-            let iid: [u8; 16] = [
-                0x44, 0xF3, 0xFD, 0x56, 0x6D, 0xFD, 0xd0, 0x11, 0x95, 0x8A, 0x00, 0x60, 0x97, 0xC9,
-                0xA0, 0x90,
-            ];
             let mut ptr: *mut std::ffi::c_void = std::ptr::null_mut();
             if CoCreateInstance(
-                clsid.as_ptr(),
+                &CLSID_TASKBAR_LIST as *const RawGuid as *const u8,
                 std::ptr::null_mut(),
                 1,
-                iid.as_ptr(),
+                &IID_ITASKBAR_LIST as *const RawGuid as *const u8,
                 &mut ptr,
             ) == 0
                 && !ptr.is_null()
@@ -287,22 +298,12 @@ pub(crate) mod desktop_pin {
     pub fn add_taskbar_tab(hwnd: isize) {
         let _com = init_com_apartment();
         unsafe {
-            // CLSID_TaskbarList {56FDF342-FD6D-11d0-958A-006097C9A090}
-            let clsid: [u8; 16] = [
-                0x42, 0xF3, 0xFD, 0x56, 0x6D, 0xFD, 0xd0, 0x11, 0x95, 0x8A, 0x00, 0x60, 0x97, 0xC9,
-                0xA0, 0x90,
-            ];
-            // IID_ITaskbarList {56FDF344-FD6D-11d0-958A-006097C9A090}
-            let iid: [u8; 16] = [
-                0x44, 0xF3, 0xFD, 0x56, 0x6D, 0xFD, 0xd0, 0x11, 0x95, 0x8A, 0x00, 0x60, 0x97, 0xC9,
-                0xA0, 0x90,
-            ];
             let mut ptr: *mut std::ffi::c_void = std::ptr::null_mut();
             if CoCreateInstance(
-                clsid.as_ptr(),
+                &CLSID_TASKBAR_LIST as *const RawGuid as *const u8,
                 std::ptr::null_mut(),
                 1,
-                iid.as_ptr(),
+                &IID_ITASKBAR_LIST as *const RawGuid as *const u8,
                 &mut ptr,
             ) == 0
                 && !ptr.is_null()
@@ -783,15 +784,21 @@ pub(crate) mod desktop_pin {
             }
         }
 
+        // Always clean up subclass & per-HWND bookkeeping on window destruction,
+        // regardless of `stay_on_desktop` or `desktop_layer`.
+        if msg == 0x0082
+        /* WM_NCDESTROY */
+        {
+            set_presence_hidden(hwnd, false);
+            forget_hwnd(hwnd);
+            RemoveWindowSubclass(hwnd, widget_subclass_proc, SUBCLASS_ID);
+            return DefSubclassProc(hwnd, msg, wparam, lparam);
+        }
+
         if desktop_layer && STAY_ON_DESKTOP_ACTIVE.load(Ordering::Relaxed) {
             // Block SC_MINIMIZE syscommand
             if msg == WM_SYSCOMMAND && (wparam & 0xFFF0) == SC_MINIMIZE {
                 return 0;
-            }
-            if msg == 0x0082
-            /* WM_NCDESTROY */
-            {
-                set_presence_hidden(hwnd, false);
             }
             // Strip SWP_HIDEWINDOW and minimize-to-offscreen moves when Windows tries
             // to hide/minimize windows on Win+D / Show Desktop, EXCEPT when presence
@@ -924,13 +931,43 @@ pub(crate) mod desktop_pin {
         std::sync::RwLock::new(Vec::new());
     static OVERLAY_HIT_RECTS: std::sync::RwLock<Vec<(String, Vec<HitRect>)>> =
         std::sync::RwLock::new(Vec::new());
+    /// Serializes `OVERLAY_HIT_RECTS` updates with `SetWindowRgn` calls so concurrent
+    /// `floaty_update_hit_rects` invocations cannot apply regions out of order.
+    /// Never acquired from `widget_subclass_proc` (which runs on the UI thread).
+    static HIT_REGION_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-    fn remember_hwnd(label: &str, hwnd: isize) {
+    /// Remember `hwnd` for `label`. Returns `true` when `label` was bound to a different
+    /// (or no) HWND so the caller knows to drop any stale cached hit rects.
+    fn remember_hwnd(label: &str, hwnd: isize) -> bool {
+        let mut changed = true;
         if let Ok(mut guard) = OVERLAY_HWNDS.write() {
             guard.retain(|(_, h)| *h != 0 && unsafe { IsWindow(*h) != 0 });
             match guard.iter_mut().find(|(l, _)| l == label) {
-                Some(slot) => slot.1 = hwnd,
+                Some(slot) => {
+                    changed = slot.1 != hwnd;
+                    slot.1 = hwnd;
+                }
                 None => guard.push((label.to_string(), hwnd)),
+            }
+        }
+        changed
+    }
+
+    fn forget_hwnd(hwnd: isize) {
+        let mut removed_labels: Vec<String> = Vec::new();
+        if let Ok(mut guard) = OVERLAY_HWNDS.try_write() {
+            guard.retain(|(l, h)| {
+                if *h == hwnd {
+                    removed_labels.push(l.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        if !removed_labels.is_empty() {
+            if let Ok(mut guard) = OVERLAY_HIT_RECTS.try_write() {
+                guard.retain(|(l, _)| !removed_labels.contains(l));
             }
         }
     }
@@ -980,6 +1017,7 @@ pub(crate) mod desktop_pin {
     }
 
     pub fn set_hit_rects(label: String, rects: Vec<HitRect>) {
+        let _serial = HIT_REGION_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let changed = if let Ok(mut guard) = OVERLAY_HIT_RECTS.write() {
             match guard.iter_mut().find(|(l, _)| *l == label) {
                 Some(slot) => {
@@ -1115,7 +1153,7 @@ pub(crate) mod desktop_pin {
     /// its page sends land on the right window.
     pub fn apply_overlay_desktop_pin(label: &str, hwnd: isize, stay_on_desktop: bool) {
         apply_desktop_pin(label, hwnd, stay_on_desktop);
-        remember_hwnd(label, hwnd);
+        let new_hwnd = remember_hwnd(label, hwnd);
         unsafe {
             // Remove WS_EX_TRANSPARENT so the shaped regions receive clicks normally
             let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
@@ -1145,16 +1183,28 @@ pub(crate) mod desktop_pin {
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
             );
         }
-        if let Ok(guard) = OVERLAY_HIT_RECTS.read() {
-            if let Some((_, rects)) = guard.iter().find(|(l, _)| l == label) {
-                apply_hit_regions(hwnd, rects);
+        {
+            let _serial = HIT_REGION_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let rects: Vec<HitRect> = if new_hwnd {
+                // Fresh or recreated HWND: drop any stale rects from a previous window so
+                // the new overlay starts fully click-through until its page syncs rects.
+                if let Ok(mut guard) = OVERLAY_HIT_RECTS.write() {
+                    guard.retain(|(l, _)| l != label);
+                }
+                Vec::new()
             } else {
-                // Fully click-through until the page reports its first rects: a
-                // fresh window with no region is fullscreen-clickable and would
-                // swallow the desktop (and show the browser menu on right-click)
-                // before the first sync lands.
-                apply_hit_regions(hwnd, &[]);
-            }
+                OVERLAY_HIT_RECTS
+                    .read()
+                    .ok()
+                    .and_then(|guard| {
+                        guard
+                            .iter()
+                            .find(|(l, _)| l == label)
+                            .map(|(_, r)| r.clone())
+                    })
+                    .unwrap_or_default()
+            };
+            apply_hit_regions(hwnd, &rects);
         }
         if crate::is_desktop_overlay_label(label) {
             lower_to_bottom(hwnd);

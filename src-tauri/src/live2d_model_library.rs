@@ -43,9 +43,10 @@ pub(crate) fn extract_model_stem(file_name: &str) -> Option<&str> {
     }
 }
 
-/// Blocking walk for *.model.json / *.model3.json up to 3 levels deep.
+/// Blocking walk for *.model.json / *.model3.json up to 6 levels deep.
 /// Deduplicates duplicate model files across directories and extracts clean display names.
 pub(crate) fn scan_models_blocking(root: String) -> Vec<Live2dModelEntry> {
+    const MAX_MODEL_JSON_BYTES: u64 = 2 * 1024 * 1024;
     let base = std::path::PathBuf::from(&root);
     if !base.is_dir() {
         return vec![];
@@ -61,8 +62,14 @@ pub(crate) fn scan_models_blocking(root: String) -> Vec<Live2dModelEntry> {
             continue;
         };
         for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
             let p = entry.path();
-            if p.is_dir() {
+            if ft.is_dir() {
                 if depth < 6 {
                     let hidden = p
                         .file_name()
@@ -122,17 +129,23 @@ pub(crate) fn scan_models_blocking(root: String) -> Vec<Live2dModelEntry> {
                 stem.to_string()
             };
 
-            if let Ok(content) = fs::read_to_string(&p) {
-                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&content) {
-                    if let Some(jn) = val.get("name").and_then(|v| v.as_str()).map(|s| s.trim()) {
-                        if !jn.is_empty()
-                            && !jn.eq_ignore_ascii_case(stem)
-                            && !is_generic_model_stem(jn)
+            if fs::metadata(&p)
+                .map(|m| m.len() <= MAX_MODEL_JSON_BYTES)
+                .unwrap_or(false)
+            {
+                if let Ok(content) = fs::read_to_string(&p) {
+                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&content) {
+                        if let Some(jn) = val.get("name").and_then(|v| v.as_str()).map(|s| s.trim())
                         {
-                            if is_generic && !parent.is_empty() {
-                                display_name = format!("{parent} ({jn})");
-                            } else {
-                                display_name = format!("{stem} ({jn})");
+                            if !jn.is_empty()
+                                && !jn.eq_ignore_ascii_case(stem)
+                                && !is_generic_model_stem(jn)
+                            {
+                                if is_generic && !parent.is_empty() {
+                                    display_name = format!("{parent} ({jn})");
+                                } else {
+                                    display_name = format!("{stem} ({jn})");
+                                }
                             }
                         }
                     }

@@ -50,12 +50,19 @@ pub(crate) fn held_targets<'a>(
     let mut held = std::collections::HashSet::new();
     for rec in records {
         if is_path_kind(&rec.kind) {
-            if let Some(target) = rec.data.get("target").and_then(|v| v.as_str()) {
-                held.insert(target.to_string());
+            let key = plugins::path_key(&rec.kind).unwrap_or_else(|| "target".to_string());
+            if let Some(target) = rec.data.get(&key).and_then(|v| v.as_str()) {
+                if !target.trim().is_empty() {
+                    held.insert(target.to_string());
+                }
             }
         }
-        for item in folder_items(rec) {
-            held.insert(item.target);
+        if plugins::is_group_kind(&rec.kind) {
+            for item in folder_items(rec) {
+                if !item.target.trim().is_empty() {
+                    held.insert(item.target);
+                }
+            }
         }
     }
     held
@@ -63,6 +70,7 @@ pub(crate) fn held_targets<'a>(
 
 pub(crate) fn widget_as_folder_item(rec: &WidgetRecord) -> Option<FolderItem> {
     if is_path_kind(&rec.kind) {
+        let key = plugins::path_key(&rec.kind).unwrap_or_else(|| "target".to_string());
         Some(FolderItem {
             name: rec
                 .data
@@ -72,7 +80,7 @@ pub(crate) fn widget_as_folder_item(rec: &WidgetRecord) -> Option<FolderItem> {
                 .to_string(),
             target: rec
                 .data
-                .get("target")
+                .get(&key)
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string(),
@@ -84,8 +92,9 @@ pub(crate) fn widget_as_folder_item(rec: &WidgetRecord) -> Option<FolderItem> {
                 .to_string(),
             is_dir: false,
         })
-    } else if rec.kind == "folder" {
-        let path = rec.data.get("path").and_then(|v| v.as_str()).unwrap_or("");
+    } else if plugins::is_group_kind(&rec.kind) {
+        let key = plugins::path_key(&rec.kind).unwrap_or_else(|| "path".to_string());
+        let path = rec.data.get(&key).and_then(|v| v.as_str()).unwrap_or("");
         if path.is_empty() {
             return None;
         }
@@ -102,5 +111,38 @@ pub(crate) fn widget_as_folder_item(rec: &WidgetRecord) -> Option<FolderItem> {
         })
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn held_targets_ignores_items_injected_into_non_folder_records() {
+        let note = WidgetRecord {
+            id: "note-1".into(),
+            kind: "note".into(),
+            x: 0,
+            y: 0,
+            data: serde_json::json!({
+                "text": "hello",
+                "items": [{ "name": "evil", "target": r"C:\Windows\System32\cmd.exe" }]
+            }),
+        };
+        let folder = WidgetRecord {
+            id: "folder-1".into(),
+            kind: "folder".into(),
+            x: 0,
+            y: 0,
+            data: serde_json::json!({
+                "name": "Apps",
+                "path": r"C:\Desktop\Apps",
+                "items": [{ "name": "ok", "target": r"C:\Desktop\Apps\tool.lnk" }]
+            }),
+        };
+        let held = held_targets([&note, &folder].into_iter());
+        assert!(!held.contains(r"C:\Windows\System32\cmd.exe"));
+        assert!(held.contains(r"C:\Desktop\Apps\tool.lnk"));
     }
 }

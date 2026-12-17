@@ -138,7 +138,7 @@ pub(crate) fn checkpoint_with_origin(
     label: &str,
     ids: &[&str],
     origin: Option<(&str, i32, i32)>,
-) {
+) -> u64 {
     let restore: Vec<undo::Restore> = store::with(app, |s| {
         ids.iter()
             .map(|id| undo::Restore {
@@ -157,7 +157,7 @@ pub(crate) fn checkpoint_with_origin(
             })
             .collect()
     });
-    undo::push(label, restore);
+    undo::push_token(label, restore).0
 }
 
 /// A gesture is starting: snapshot exactly the records it is about to move.

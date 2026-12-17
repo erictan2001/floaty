@@ -170,7 +170,7 @@ pub fn show(app: &AppHandle) -> tauri::Result<()> {
     // monitors, a launcher that opens on the other one is a launcher you have to
     // go and fetch.
     if let Some((x, y)) = cursor_monitor_spot(app, WIDTH, HEIGHT) {
-        let _ = window.set_position(tauri::LogicalPosition::new(x, y));
+        let _ = window.set_position(tauri::PhysicalPosition::new(x, y));
     } else {
         let _ = window.center();
     }
@@ -211,25 +211,27 @@ pub fn parse_shortcut(text: &str) -> Option<String> {
         .map(|_| text.to_string())
 }
 
-/// Where to put the palette: centred on the monitor the pointer is on, a third of
-/// the way down it. `None` when the platform will not say where the pointer is —
-/// the window then stays wherever it was built.
-fn cursor_monitor_spot(app: &AppHandle, w: f64, h: f64) -> Option<(f64, f64)> {
+/// Where to put the palette in physical px: centred on the monitor the pointer is on,
+/// a third of the way down it. Using physical coordinates avoids mixed-DPI scaling drift
+/// when moving the window from one monitor's scale factor onto another.
+fn cursor_monitor_spot(app: &AppHandle, w: f64, h: f64) -> Option<(i32, i32)> {
     let cursor = app.cursor_position().ok()?;
-    // The screen model does the arithmetic: the cursor is in physical px and the
-    // palette is placed in record space, which is what `to_virtual` is for.
     let on = crate::screens(app).into_iter().find(|s| {
         cursor.x >= s.physical.x
             && cursor.y >= s.physical.y
             && cursor.x < s.physical.x + s.physical.w
             && cursor.y < s.physical.y + s.physical.h
     })?;
-    // centred horizontally on the pointer's screen, a third of the way down it
-    let _ = on;
-    let left = on.logical.x + ((on.logical.w - w) / 2.0).max(0.0);
-    let top = on.logical.y + (on.logical.h - h) / 3.0;
-    Some((left.round(), top.round()))
+    let pw = w * on.scale;
+    let ph = h * on.scale;
+    let left = on.physical.x + ((on.physical.w - pw) / 2.0).max(0.0);
+    let top = on.physical.y + ((on.physical.h - ph) / 3.0).max(0.0);
+    Some((left.round() as i32, top.round() as i32))
 }
+
+/// The currently registered palette shortcut, so changing it unregisters the old key
+/// only after the new key succeeds (never leaving the user without a working hotkey).
+static ACTIVE_PALETTE_SHORTCUT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
 /// Point the launcher hotkey at `accelerator`, replacing whatever was there.
 ///
@@ -245,29 +247,47 @@ pub fn register_shortcut(app: &AppHandle, accelerator: &str) -> Result<(), Strin
     }
     let shortcut = tauri_plugin_global_shortcut::Shortcut::from_str(text)
         .map_err(|e| format!("'{text}' is not a key combination ({e})"))?;
-    // Only ours: unregistering everything is safe here because this is the only
-    // global shortcut floaty registers.
-    let _ = app.global_shortcut().unregister_all();
-    let registered = app
-        .global_shortcut()
-        .register(shortcut)
-        .map_err(|e| format!("'{text}' could not be registered ({e})"));
-    // Every global key floaty holds is registered here, because `unregister_all` is how
-    // this function changes its mind: a key registered anywhere else would vanish the
-    // next time the launcher's row is touched. A key that is already taken is logged and
-    // survived rather than fatal — the launcher must still open if something else owns it.
+
+    // Ensure the fixed desktop shortcuts are registered without tearing down a working
+    // palette shortcut.
     for (key, what) in [
         (crate::PASTE_ACCELERATOR, "clipboard"),
         (crate::UNDO_ACCELERATOR, "undo"),
         (crate::REDO_ACCELERATOR, "redo"),
     ] {
-        if let Ok(shortcut) = tauri_plugin_global_shortcut::Shortcut::from_str(key) {
-            if let Err(e) = app.global_shortcut().register(shortcut) {
-                crate::log_line(app, &format!("{what}: {key} is taken ({e})"));
+        if let Ok(fixed) = tauri_plugin_global_shortcut::Shortcut::from_str(key) {
+            if !app.global_shortcut().is_registered(fixed) {
+                if let Err(e) = app.global_shortcut().register(fixed) {
+                    crate::log_line(app, &format!("{what}: {key} is taken ({e})"));
+                }
             }
         }
     }
-    registered
+
+    let mut active = ACTIVE_PALETTE_SHORTCUT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let prev_text = active.clone();
+    if prev_text.as_deref() == Some(text) && app.global_shortcut().is_registered(shortcut) {
+        return Ok(());
+    }
+
+    // Register the new shortcut first; only unregister the previous one on success so a
+    // conflict on the new key never drops the previously working launcher shortcut.
+    if !app.global_shortcut().is_registered(shortcut) {
+        app.global_shortcut()
+            .register(shortcut)
+            .map_err(|e| format!("'{text}' could not be registered ({e})"))?;
+    }
+    if let Some(old_text) = prev_text {
+        if old_text != text {
+            if let Ok(old_shortcut) = tauri_plugin_global_shortcut::Shortcut::from_str(&old_text) {
+                let _ = app.global_shortcut().unregister(old_shortcut);
+            }
+        }
+    }
+    *active = Some(text.to_string());
+    Ok(())
 }
 
 /// Whether the key in the settings is the key that is actually registered.

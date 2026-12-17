@@ -316,6 +316,18 @@ fn push_capped(body: &mut Vec<u8>, chunk: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+static HTTP_CLIENT: LazyLock<Result<reqwest::Client, String>> =
+    LazyLock::new(|| build_client(Some(REQUEST_TIMEOUT)));
+static SSE_CLIENT: LazyLock<Result<reqwest::Client, String>> = LazyLock::new(|| build_client(None));
+
+fn shared_http_client() -> Result<reqwest::Client, String> {
+    HTTP_CLIENT.as_ref().cloned().map_err(Clone::clone)
+}
+
+fn shared_sse_client() -> Result<reqwest::Client, String> {
+    SSE_CLIENT.as_ref().cloned().map_err(Clone::clone)
+}
+
 fn build_client(total_timeout: Option<Duration>) -> Result<reqwest::Client, String> {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let mut builder = reqwest::Client::builder()
@@ -366,7 +378,7 @@ pub(crate) async fn floaty_local_request(
         &format!("[local] {kind} {service} {method} {}", url.path()),
     );
 
-    let client = build_client(Some(REQUEST_TIMEOUT))?;
+    let client = shared_http_client()?;
     let mut req = client.request(method, url).headers(header_map);
     if let Some(text) = body {
         req = req.body(text);
@@ -419,7 +431,7 @@ pub(crate) async fn floaty_local_stream_open(
         "local-stream-{}",
         STREAM_SEQ.fetch_add(1, Ordering::Relaxed)
     );
-    let client = build_client(None)?;
+    let client = shared_sse_client()?;
 
     log_line(
         &app,

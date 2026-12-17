@@ -281,11 +281,17 @@ pub fn run() {
             // the store we just loaded is known good: pin it as the backup
             refresh_backup(&store_file(&handle), true);
 
-            // Dynamically scope models for any restored Live2D widgets
-            for rec in &saved {
-                if rec.kind == "live2d" {
-                    if let Some(m) = rec.data.get("model").and_then(|v| v.as_str()) {
-                        allow_asset_path(&handle, m);
+            // Dynamically scope models for any restored Live2D widgets only when they
+            // live inside the configured Live2D library root.
+            let boot_live2d = load_settings(&handle).live2d_root;
+            if !boot_live2d.trim().is_empty() {
+                for rec in &saved {
+                    if rec.kind == "live2d" {
+                        if let Some(m) = rec.data.get("model").and_then(|v| v.as_str()) {
+                            if under_root(m, &boot_live2d) {
+                                allow_asset_path(&handle, m);
+                            }
+                        }
                     }
                 }
             }
@@ -480,18 +486,16 @@ pub fn run() {
 
             // Spawn overlay window after plugins and trust grants are ready so
             // WebView2 initialization never races the first `floaty_plugins` call.
+            // `spawn_overlay_windows` also calls `sync_top_overlay`.
             if let Err(e) = spawn_overlay_windows(&handle) {
                 log_line(&handle, &format!("spawn_overlay_window FAILED: {e}"));
             }
-            // A pin survives a restart: whatever was pinned comes back in the top
-            // layer, which means building that layer again.
-            sync_top_overlay(&handle);
             OVERLAYS_READY.store(true, std::sync::atomic::Ordering::SeqCst);
             let bg_app = handle.clone();
             tauri::async_runtime::spawn(async move {
                 upgrade_low_res_icons(&bg_app).await;
                 let s = load_settings(&bg_app);
-                if !s.files_root.is_empty() {
+                if root_confirmed_for_this_launch(&s) && !s.files_root.is_empty() {
                     let _ = floaty_sync_files(None, bg_app.clone());
                 }
             });
@@ -602,9 +606,7 @@ pub fn run() {
                 event,
                 tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit
             ) {
-                if STORE_DIRTY.swap(false, std::sync::atomic::Ordering::SeqCst) {
-                    write_store_now(app);
-                }
+                store::flush_if_dirty(app);
                 if matches!(event, tauri::RunEvent::Exit) {
                     plugin_local::close_all();
                     signal_shutdown();
@@ -1527,6 +1529,7 @@ mod tests {
         store.put(rec.clone());
 
         let step = |restore: Vec<undo::Restore>, disk: Vec<undo::DiskOp>| undo::Step {
+            id: 0,
             label: "test".to_string(),
             restore,
             disk,

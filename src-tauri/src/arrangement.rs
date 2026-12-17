@@ -26,34 +26,51 @@ use tauri::{AppHandle, Emitter};
 ///
 /// Runs on a thread it is handed, never on the pumping thread: it touches the
 /// webview, the window manager and the disk.
+static LAST_FITTED_ARRANGEMENT: std::sync::LazyLock<std::sync::Mutex<String>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(String::new()));
+
 pub fn display_arrangement_changed() {
-    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static LAST_FIT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
     if !OVERLAYS_READY.load(std::sync::atomic::Ordering::SeqCst) {
-        return;
-    }
-    let now = elapsed_ms();
-    let previous = LAST.swap(now, std::sync::atomic::Ordering::SeqCst);
-    // Every top-level window gets the message — five of ours means five threads — and
-    // one change is one job. Short enough that a second, real change still counts.
-    if now.saturating_sub(previous) < 2_000 {
         return;
     }
     let Some(app) = shared_app() else {
         return;
     };
+    let now = elapsed_ms();
+    let current = arrangement_now(&app);
+    // Always record the latest arrangement so a trailing real mode switch inside a burst
+    // is never dropped; only throttle the immediate `fit_desktop` call.
+    if let Ok(mut pending) = PENDING_ARRANGEMENT.lock() {
+        note_arrangement(&mut pending, current.clone(), now);
+    }
+    let prev = LAST_FIT_MS.load(std::sync::atomic::Ordering::SeqCst);
+    let throttled = prev != u64::MAX && now.saturating_sub(prev) < 500;
+    if throttled {
+        return;
+    }
+    if LAST_FIT_MS
+        .compare_exchange(
+            prev,
+            now,
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+        )
+        .is_err()
+    {
+        return;
+    }
     log_line(&app, "monitors: the arrangement changed");
     // what cannot wait: the windows, and the pages' idea of the layout
     fit_desktop(&app);
-    // what must: note the shape, and let the watch below rearrange for it once it has
-    // stood still. A newer report replaces this one, which is the whole mechanism.
-    if let Ok(mut pending) = PENDING_ARRANGEMENT.lock() {
-        note_arrangement(&mut pending, arrangement_now(&app), now);
+    if let Ok(mut fitted) = LAST_FITTED_ARRANGEMENT.lock() {
+        *fitted = current;
     }
 }
 
 /// The arrangement as one value, read from the platform right now.
 pub(crate) fn arrangement_now(app: &AppHandle) -> String {
-    screens::arrangement(screens::union(&screens(app)))
+    screens::arrangement_of(&screens(app))
 }
 
 /// How long the arrangement has to stand still before the desktop is rearranged for it.
@@ -122,6 +139,18 @@ pub(crate) fn start_arrangement_watch() {
         // here now, or for none at all.
         if arrangement_now(&app) != fingerprint {
             continue;
+        }
+        // If a trailing display change arrived during the immediate-fit throttle window,
+        // refit overlays now that the final shape has settled.
+        let needs_fit = LAST_FITTED_ARRANGEMENT
+            .lock()
+            .ok()
+            .is_some_and(|fitted| *fitted != fingerprint);
+        if needs_fit {
+            fit_desktop(&app);
+            if let Ok(mut fitted) = LAST_FITTED_ARRANGEMENT.lock() {
+                *fitted = fingerprint.clone();
+            }
         }
         // Say so either way. A re-home that finds nothing says nothing, and then a log with
         // no "brought ..." lines reads the same whether the arrangement was rearranged for
@@ -320,7 +349,11 @@ pub(crate) fn rehome_into(
                 return None;
             }
             let (nx, ny) = screens::confine(list, rec.x as f64, rec.y as f64, w, h, 0.0)?;
-            Some((rec.id.clone(), nx as i32, ny as i32))
+            let (nx, ny) = (nx as i32, ny as i32);
+            if nx == rec.x && ny == rec.y {
+                return None;
+            }
+            Some((rec.id.clone(), nx, ny))
         })
         .collect();
     for (id, nx, ny) in flush {
@@ -332,7 +365,9 @@ pub(crate) fn rehome_into(
             rec.x = nx;
             rec.y = ny;
         });
-        moved.push(id);
+        if !moved.contains(&id) {
+            moved.push(id);
+        }
     }
     moved
 }
@@ -393,7 +428,13 @@ fn remember_place(rec: &mut WidgetRecord, arrangement: &str, to_x: i32, to_y: i3
 /// Fit the desktop to the screens that exist now, and bring back anything that was
 /// left off-screen. The Diagnostics tab's button: the same work a display change
 /// does, for a user who would rather press something than restart.
+///
+/// Async + `spawn_blocking` on purpose: `reconcile_desktop` dispatches
+/// `spawn_overlays_on_main` via `run_on_main_thread` and blocks on its reply, so running
+/// this synchronously on the main UI thread deadlocks.
 #[tauri::command]
-pub(crate) fn floaty_rehome_floaties(app: AppHandle) -> Result<usize, String> {
-    Ok(reconcile_desktop(&app).len())
+pub(crate) async fn floaty_rehome_floaties(app: AppHandle) -> Result<usize, String> {
+    tauri::async_runtime::spawn_blocking(move || reconcile_desktop(&app).len())
+        .await
+        .map_err(|e| e.to_string())
 }

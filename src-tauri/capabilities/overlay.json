@@ -2,15 +2,6 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "overlay",
   "description": "Capabilities for Floaty desktop overlay windows",
-  "windows": ["desktop-overlay", "desktop-overlay-*", "top-overlay"],
-  "permissions": [
-    "core:default",
-    "dialog:default",
-    "core:window:allow-hide",
-    "core:window:allow-show",
-    "core:window:allow-set-position",
-    "core:window:allow-set-size",
-    "core:window:allow-cursor-position",
-    "core:window:allow-set-always-on-top"
-  ]
+  "windows": ["desktop-overlay", "desktop-overlay-*", "top-overlay", "top-overlay-*"],
+  "permissions": ["core:default", "dialog:allow-confirm"]
 }

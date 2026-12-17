@@ -110,7 +110,7 @@ pub(crate) fn free_name(dir: &Path, name: impl AsRef<Path>) -> Result<PathBuf, S
 ///
 /// The exception is the item's own name in another case. Windows remembers one case at a time,
 /// so `Marina` → `MARINA` is the same place spelled differently, not a collision.
-fn move_no_replace(from: &Path, dest: &Path) -> std::io::Result<()> {
+pub(crate) fn move_no_replace(from: &Path, dest: &Path) -> std::io::Result<()> {
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt;

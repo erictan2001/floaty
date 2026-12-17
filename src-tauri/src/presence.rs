@@ -87,10 +87,11 @@ const FULLSCREEN_SLACK: f64 = 2.0;
 /// The shell classes that are never "an app in front": the desktop itself, the taskbar,
 /// the start menu and its hosts, the alt-tab overlay, and the IME/foreground staging
 /// windows Windows creates for its own bookkeeping.
-pub const SHELL_CLASSES: [&str; 7] = [
+pub const SHELL_CLASSES: [&str; 8] = [
     "Progman",
     "WorkerW",
     "Shell_TrayWnd",
+    "Shell_SecondaryTrayWnd",
     "Windows.UI.Core.CoreWindow",
     "XamlExplorerHostIslandWindow",
     "ForegroundStaging",
@@ -429,5 +430,11 @@ mod tests {
         assert!(Rect::new(-1.0, 0.0, 2881.0, 1920.0).covers(&screen, FULLSCREEN_SLACK));
         assert!(!Rect::new(0.0, 0.0, 2880.0, 1824.0).covers(&screen, FULLSCREEN_SLACK));
         assert!(!Rect::new(0.0, 0.0, 1920.0, 1920.0).covers(&screen, FULLSCREEN_SLACK));
+    }
+
+    #[test]
+    fn secondary_taskbar_counts_as_shell() {
+        assert!(is_shell_class("Shell_SecondaryTrayWnd"));
+        assert!(is_shell_class("shell_secondarytraywnd"));
     }
 }

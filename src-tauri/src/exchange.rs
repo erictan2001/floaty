@@ -220,13 +220,22 @@ pub enum Arrival {
 /// Is this path inside somewhere Windows owns — a program's install directory, or the
 /// system itself? Those are the paths where a move breaks something.
 pub fn is_program_dir(path: &std::path::Path) -> bool {
-    path.components().any(|c| {
-        let text = c.as_os_str().to_string_lossy().to_ascii_lowercase();
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let parts: Vec<String> = resolved
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
+        .collect();
+    if parts.iter().any(|text| {
         text == "program files"
             || text == "program files (x86)"
             || text == "windows"
             || text == "programdata"
-    })
+    }) {
+        return true;
+    }
+    parts
+        .windows(3)
+        .any(|w| w[0] == "appdata" && w[1] == "local" && w[2] == "programs")
 }
 
 /// Are these two paths on the same volume? (`C:\` vs `D:\`.)
