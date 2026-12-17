@@ -9,6 +9,8 @@ The plugin API version is a different number with a policy of its own — see
 
 ## Unreleased
 
+## 0.4.0 - 2026-12-17
+
 ### Added
 
 - **Plugin API 5: `localServices` and `api.localService(name)`.** A plugin can declare up to
